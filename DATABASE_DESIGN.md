@@ -35,7 +35,7 @@
 
 ### 1.2 设计原则
 
-1. **主键策略**：Platform 表使用 `BIGSERIAL` 自增整型主键（Prisma `@default(autoincrement()) @db.BigInt`），对外暴露用 `slug` / `ulid` 等稳定标识；Practice 表使用 `BIGSERIAL` 主键 + 业务编号唯一键。
+1. **主键策略**：Platform 表使用 UUID 主键（Prisma `@default(uuid()) @db.Uuid`），对外暴露用 `slug` / `problem_number` 等稳定标识；Practice 表使用 `BIGSERIAL` 主键 + 业务编号唯一键。
 2. **金额一律 `NUMERIC`**：练习数据中所有金额（订单、支付、退款、账单、保费、赔款）使用 `NUMERIC(14,2)` 及以上精度，判题按精确数值比较（PRD 7.4）。
 3. **时间一律 `TIMESTAMPTZ`**：所有时间存 UTC，API 输出 ISO 8601（PRD 9.8）；用户时区仅是展示偏好。
 4. **枚举双层约束**：Platform 枚举用 PostgreSQL `ENUM` 类型（Prisma enum 映射）；Practice 数据集中状态类字段用 `TEXT + CHECK`，便于逐数据集演进。
@@ -49,7 +49,7 @@
 
 | PRD 章节 | 需求 | 承载表 |
 |---|---|---|
-| 2.1–2.4 用户角色权限 | 用户、RBAC、会话 | `users` `roles` `user_roles` `refresh_tokens` |
+| 2.1–2.4 用户角色权限 | 用户、RBAC、会话 | `users` `roles` `user_roles` `sessions` |
 | 5.5–5.6 题库 | 题目、分类、知识点、数据集版本 | `problems` `categories` `tags` `problem_categories` `problem_tags` `datasets` `dataset_versions` |
 | 5.6/7.x 判题 | 提交、用例、结果 | `submissions` `test_cases` `test_case_results` |
 | 5.4/5.10 进度 | 题目进度 | `user_problem_progress` |
@@ -64,7 +64,7 @@
 
 ## 2. Platform Database — Prisma Schema
 
-> 本章 Schema 取自 kimi 方案（26 个 model、12 个枚举，含逐用例判题结果表 `submission_test_results`、提交幂等键、`citext` 邮箱唯一、Refresh Token 轮换会话等最细建模），替代 qianwen 基线的原第 2 章；原第 2 章内容已完整存档于附录 A。术语对照：本章 `sessions` 模型（Refresh Token 轮换会话）对应第 3 章 DDL 与第 5 章图中的物理表 `refresh_tokens`，建库时二选一统一命名即可。
+> 本章 Schema 取自 kimi 方案（26 个 model、11 个枚举，含逐用例判题结果表 `submission_test_results`、提交幂等键、`citext` 邮箱唯一、Refresh Token 轮换会话等最细建模），替代 qianwen 基线的原第 2 章；原第 2 章内容已完整存档于附录 A。术语统一：本章 `sessions` 模型（Refresh Token 轮换会话）对应第 3 章 DDL 与第 5 章图中的物理表 `sessions`。
 > 文件位置建议：`apps/api/prisma/schema.prisma`。Prisma 仅访问 Platform Database。
 
 ```prisma
@@ -156,9 +156,11 @@ enum TestResultStatus {
 model User {
   id              String     @id @default(uuid()) @db.Uuid
   email           String     @unique @db.Citext
-  name            String     @db.VarChar(64)
+  name            String     @db.VarChar(100)
   passwordHash    String     @map("password_hash")
-  timezone        String     @default("UTC")
+  avatarUrl       String?    @map("avatar_url")
+  timezone        String     @default("UTC") @db.VarChar(64)
+  editorSettings  Json?      @map("editor_settings")
   status          UserStatus @default(ACTIVE)
   emailVerifiedAt DateTime?  @map("email_verified_at") @db.Timestamptz(6)
   lastLoginAt     DateTime?  @map("last_login_at") @db.Timestamptz(6)
@@ -166,7 +168,8 @@ model User {
   updatedAt       DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   sessions               Session[]
-  roles                  UserRole[]
+  roles                  UserRole[]           @relation("UserRoleUser")
+  grantedRoles           UserRole[]           @relation("UserRoleGrantedBy")
   submissions            Submission[]
   problemProgress        UserProblemProgress[]
   lessonProgress         UserLessonProgress[]
@@ -184,6 +187,7 @@ model Session {
   id               String    @id @default(uuid()) @db.Uuid
   userId           String    @map("user_id") @db.Uuid
   refreshTokenHash String    @unique @map("refresh_token_hash")
+  familyId         String    @map("family_id") @db.Uuid   // 同一家族用于 Refresh Token 重用检测（PRD 5.3）
   expiresAt        DateTime  @map("expires_at") @db.Timestamptz(6)
   revokedAt        DateTime? @map("revoked_at") @db.Timestamptz(6)
   ip               String?   @db.Inet
@@ -193,6 +197,7 @@ model Session {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, revokedAt])
+  @@index([familyId])
   @@map("sessions")
 }
 
@@ -208,12 +213,14 @@ model Role {
 }
 
 model UserRole {
-  userId    String   @map("user_id") @db.Uuid
-  roleId    String   @map("role_id") @db.Uuid
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  userId      String   @map("user_id") @db.Uuid
+  roleId      String   @map("role_id") @db.Uuid
+  grantedById String?  @map("granted_by_id") @db.Uuid   // 操作管理员，写审计
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  user        User  @relation("UserRoleUser", fields: [userId], references: [id], onDelete: Cascade)
+  role        Role  @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  grantedBy   User? @relation("UserRoleGrantedBy", fields: [grantedById], references: [id], onDelete: SetNull)
 
   @@id([userId, roleId])
   @@index([roleId, userId])
@@ -227,12 +234,16 @@ model Category {
   slug        String   @unique
   name        String
   description String?
+  parentId    String?  @map("parent_id") @db.Uuid   // 自引用层级（基础查询/聚合/JOIN/CTE/窗口函数）
   sortOrder   Int      @default(0) @map("sort_order")
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
+  parent   Category?         @relation("CategoryTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children Category[]        @relation("CategoryTree")
   problems ProblemCategory[]
 
+  @@index([parentId])
   @@map("categories")
 }
 
@@ -318,7 +329,7 @@ model Problem {
   id                 String        @id @default(uuid()) @db.Uuid
   slug               String        @unique
   problemNumber      Int           @unique @map("problem_number")
-  title              String
+  title              String        @db.VarChar(200)
   difficulty         Difficulty
   description        String
   businessContext    String?       @map("business_context")
@@ -330,12 +341,15 @@ model Problem {
   datasetVersionId   String        @map("dataset_version_id") @db.Uuid
   timeLimitMs        Int           @default(5000) @map("time_limit_ms")
   rowLimit           Int           @default(1000) @map("row_limit")
+  maxResponseBytes   Int           @default(262144) @map("max_response_bytes")
   orderRequired      Boolean       @default(false) @map("order_required")
   strictColumnNames  Boolean       @default(true) @map("strict_column_names")
   numericTolerance   Decimal?      @map("numeric_tolerance") @db.Decimal(19, 4)
   isTransactional    Boolean       @default(false) @map("is_transactional")
+  showTestCaseCount  Boolean       @default(true) @map("show_test_case_count")
   status             ContentStatus @default(DRAFT)
   version            Int           @default(1)
+  judgeVersion       Int           @default(1) @map("judge_version")   // 判题逻辑版本（PRD 5.6 可复现性）
   publishedAt        DateTime?     @map("published_at") @db.Timestamptz(6)
   createdById        String?       @map("created_by") @db.Uuid
   updatedById        String?       @map("updated_by") @db.Uuid
@@ -389,12 +403,15 @@ model Submission {
   userId           String           @map("user_id") @db.Uuid
   problemId        String           @map("problem_id") @db.Uuid
   problemVersion   Int              @map("problem_version")
+  judgeVersion     Int              @map("judge_version")   // 判题当时的判题逻辑版本（PRD 5.6）
   datasetVersionId String           @map("dataset_version_id") @db.Uuid
   sql              String
   status           SubmissionStatus @default(QUEUED)
-  queueJobId       String?          @map("queue_job_id")
+  queueJobId       String?          @map("queue_job_id") @db.VarChar(100)
   idempotencyKey   String?          @unique @map("idempotency_key")
+  attempt          Int              @default(1)   // 系统错误受控重试计数
   clientIp         String?          @map("client_ip") @db.Inet
+  errorSummary     String?          @map("error_summary")   // 用户可见错误摘要（脱敏）
   startedAt        DateTime?        @map("started_at") @db.Timestamptz(6)
   finishedAt       DateTime?        @map("finished_at") @db.Timestamptz(6)
   durationMs       Int?             @map("duration_ms")
@@ -600,6 +617,7 @@ model UserPlaygroundQuery {
   rowCount         Int?     @map("row_count")
   durationMs       Int?     @map("duration_ms")
   success          Boolean
+  truncated        Boolean  @default(false)
   errorMessage     String?  @map("error_message")
   createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
@@ -619,6 +637,7 @@ model AuditLog {
   resourceType String  @map("resource_type")
   resourceId  String   @map("resource_id")
   summary     Json
+  requestId   String?  @map("request_id") @db.VarChar(64)
   ip          String?  @db.Inet
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
@@ -639,7 +658,7 @@ model AuditLog {
 > ALTER TABLE problems ADD CONSTRAINT problems_row_limit_check
 >   CHECK (row_limit BETWEEN 1 AND 10000);
 > ALTER TABLE users ADD CONSTRAINT users_name_length_check
->   CHECK (char_length(name) BETWEEN 1 AND 64);
+>   CHECK (char_length(name) BETWEEN 1 AND 100);
 > ALTER TABLE dataset_versions ADD CONSTRAINT dataset_versions_version_check
 >   CHECK (version > 0);
 > ALTER TABLE submissions ADD CONSTRAINT submissions_finished_check
@@ -653,367 +672,397 @@ model AuditLog {
 
 ## 3. Platform Database — PostgreSQL 表结构（DDL）
 
-> Prisma Migration 生成的 SQL 等价物，作为 DBA 审阅基准。全部语句幂等风格省略 `IF NOT EXISTS` 以便审阅，实际迁移由 Prisma 管理。
+> 本章是第 2 章 Prisma Schema 的忠实 SQL 等价物，作为 DBA 审阅基准与手写迁移的参照。实际迁移由 Prisma 管理；以下 DDL 省略 `IF NOT EXISTS` 以便审阅。枚举类型名与 Prisma enum 一一对应。
 
-### 3.0 枚举类型
+### 3.0 扩展与枚举类型
 
 ```sql
-CREATE TYPE difficulty_enum      AS ENUM ('EASY','MEDIUM','HARD');
-CREATE TYPE problem_status_enum  AS ENUM ('DRAFT','PUBLISHED','ARCHIVED');
-CREATE TYPE submission_status_enum AS ENUM
-  ('queued','running','accepted','wrong_answer','runtime_error','system_error','cancelled');
-CREATE TYPE user_role_key_enum   AS ENUM ('USER','ADMIN');
-CREATE TYPE test_case_kind_enum  AS ENUM ('SAMPLE','HIDDEN','EDGE');
-CREATE TYPE compare_mode_enum    AS ENUM ('ORDERED','MULTISET');
-CREATE TYPE challenge_scene_enum AS ENUM ('ECOMMERCE','PAYMENT','INVENTORY','SAAS','INSURANCE','MIXED');
-CREATE TYPE challenge_prog_enum  AS ENUM ('IN_PROGRESS','COMPLETED');
-CREATE TYPE dataset_health_enum  AS ENUM ('HEALTHY','DEGRADED','BROKEN');
+-- 必需扩展
+CREATE EXTENSION IF NOT EXISTS "citext";       -- 邮箱大小写不敏感唯一（PRD 5.2）
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";     -- gen_random_uuid()
+
+-- 枚举类型（与 §2 Prisma enum 一一对应）
+CREATE TYPE user_status             AS ENUM ('ACTIVE','DISABLED');
+CREATE TYPE role_name               AS ENUM ('USER','ADMIN');
+CREATE TYPE difficulty              AS ENUM ('BASIC','INTERMEDIATE','ADVANCED');
+CREATE TYPE content_status          AS ENUM ('DRAFT','PUBLISHED','ARCHIVED');
+CREATE TYPE scenario_type           AS ENUM ('ECOMMERCE','PAYMENT','INVENTORY','SAAS','INSURANCE');
+CREATE TYPE dataset_version_status  AS ENUM ('DRAFT','READY','DEPRECATED');
+CREATE TYPE test_case_visibility    AS ENUM ('PUBLIC','HIDDEN');
+CREATE TYPE compare_mode            AS ENUM ('UNORDERED_ROWS','ORDERED_ROWS','TOLERANCE');
+CREATE TYPE submission_status       AS ENUM ('QUEUED','RUNNING','ACCEPTED','WRONG_ANSWER','RUNTIME_ERROR','SYSTEM_ERROR','CANCELLED');
+CREATE TYPE problem_progress_status AS ENUM ('ATTEMPTED','ACCEPTED');
+CREATE TYPE test_result_status      AS ENUM ('PASSED','FAILED','CASE_ERROR');
 ```
 
 ### 3.1 用户 / 权限 / 会话
 
 ```sql
 CREATE TABLE users (
-  id              BIGSERIAL PRIMARY KEY,
-  email           VARCHAR(255) NOT NULL,
-  password_hash   VARCHAR(255) NOT NULL,
-  name            VARCHAR(100) NOT NULL,
-  avatar_url      TEXT,
-  role            user_role_key_enum NOT NULL DEFAULT 'USER',
-  timezone        VARCHAR(64) NOT NULL DEFAULT 'UTC',
-  editor_settings JSONB,
-  is_active       BOOLEAN NOT NULL DEFAULT TRUE,
-  last_login_at   TIMESTAMPTZ,
-  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT uq_users_email UNIQUE (email),                -- 规范化后唯一（PRD 5.2）
+  id                UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+  email             CITEXT      NOT NULL UNIQUE,                -- 规范化后唯一（PRD 5.2）
+  name              VARCHAR(100) NOT NULL,
+  password_hash     TEXT        NOT NULL,
+  avatar_url        TEXT,
+  timezone          VARCHAR(64) NOT NULL DEFAULT 'UTC',
+  editor_settings   JSONB,
+  status            user_status NOT NULL DEFAULT 'ACTIVE',
+  email_verified_at TIMESTAMPTZ(6),
+  last_login_at     TIMESTAMPTZ(6),
+  created_at        TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
   CONSTRAINT ck_users_name CHECK (char_length(name) BETWEEN 1 AND 100),
   CONSTRAINT ck_users_editor CHECK (editor_settings IS NULL OR jsonb_typeof(editor_settings) = 'object')
 );
-CREATE INDEX idx_users_active ON users (is_active) WHERE is_active = FALSE; -- 禁用账号筛查
+CREATE INDEX idx_users_status ON users (status) WHERE status = 'DISABLED';
 
 CREATE TABLE roles (
-  id         BIGSERIAL PRIMARY KEY,
-  key        VARCHAR(50) NOT NULL UNIQUE,
-  name       VARCHAR(100) NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  id         UUID      PRIMARY KEY DEFAULT gen_random_uuid(),
+  name       role_name NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ(6) NOT NULL DEFAULT now()
 );
 
 CREATE TABLE user_roles (
-  user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  role_id    BIGINT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
-  granted_by BIGINT REFERENCES users(id),
-  granted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  user_id        UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role_id        UUID NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+  granted_by_id  UUID REFERENCES users(id) ON DELETE SET NULL,   -- 操作管理员，写审计
+  created_at     TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, role_id)
 );
+CREATE INDEX idx_user_roles_role ON user_roles (role_id, user_id);
 
-CREATE TABLE refresh_tokens (
-  id         BIGSERIAL PRIMARY KEY,
-  user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  token_hash CHAR(64) NOT NULL,
-  family_id  UUID NOT NULL,
-  expires_at TIMESTAMPTZ NOT NULL,
-  revoked_at TIMESTAMPTZ,
-  user_agent VARCHAR(255),
-  ip         INET,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT uq_rt_hash UNIQUE (token_hash),
-  CONSTRAINT ck_rt_expiry CHECK (expires_at > created_at)
+CREATE TABLE sessions (
+  id                 UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id            UUID        NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  refresh_token_hash TEXT        NOT NULL UNIQUE,
+  family_id          UUID        NOT NULL,                       -- 同一家族用于 Refresh Token 重用检测（PRD 5.3）
+  expires_at         TIMESTAMPTZ(6) NOT NULL,
+  revoked_at         TIMESTAMPTZ(6),
+  ip                 INET,
+  user_agent         TEXT,
+  created_at         TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  CONSTRAINT ck_sessions_expiry CHECK (expires_at > created_at)
 );
-CREATE INDEX idx_sessions_user_exp ON refresh_tokens (user_id, expires_at);
+CREATE INDEX idx_sessions_user_revoked ON sessions (user_id, revoked_at);
+CREATE INDEX idx_sessions_family ON sessions (family_id);
 ```
 
 ### 3.2 题库域
 
 ```sql
 CREATE TABLE categories (
-  id         BIGSERIAL PRIMARY KEY,
-  slug       VARCHAR(100) NOT NULL UNIQUE,
-  name       VARCHAR(100) NOT NULL,
-  parent_id  BIGINT REFERENCES categories(id) ON DELETE SET NULL,
-  sort_order INT NOT NULL DEFAULT 0,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT ck_cat_not_self CHECK (parent_id IS NULL OR parent_id <> id)
+  id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug        TEXT        NOT NULL UNIQUE,
+  name        TEXT        NOT NULL,
+  description TEXT,
+  parent_id   UUID        REFERENCES categories(id) ON DELETE SET NULL,  -- 自引用层级
+  sort_order  INT         NOT NULL DEFAULT 0,
+  created_at  TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  CONSTRAINT ck_categories_not_self CHECK (parent_id IS NULL OR parent_id <> id)
 );
 CREATE INDEX idx_categories_parent ON categories (parent_id);
 
 CREATE TABLE tags (
-  id         BIGSERIAL PRIMARY KEY,
-  slug       VARCHAR(100) NOT NULL UNIQUE,
-  name       VARCHAR(100) NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug        TEXT        NOT NULL UNIQUE,
+  name        TEXT        NOT NULL,
+  description TEXT,
+  created_at  TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ(6) NOT NULL DEFAULT now()
 );
 
+CREATE TABLE problem_categories (
+  problem_id  UUID        NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+  category_id UUID        NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+  created_at  TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  PRIMARY KEY (problem_id, category_id)
+);
+CREATE INDEX idx_problem_categories_cat ON problem_categories (category_id, problem_id);
+
+CREATE TABLE problem_tags (
+  problem_id UUID        NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+  tag_id     UUID        NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  PRIMARY KEY (problem_id, tag_id)
+);
+CREATE INDEX idx_problem_tags_tag ON problem_tags (tag_id, problem_id);
+```
+
+### 3.3 数据集域
+
+```sql
 CREATE TABLE datasets (
-  id              BIGSERIAL PRIMARY KEY,
-  slug            VARCHAR(100) NOT NULL UNIQUE,
-  name            VARCHAR(150) NOT NULL,
-  description     TEXT,
-  practice_schema VARCHAR(63) NOT NULL,       -- Practice 库 schema 名（标识符规则，见 §5.4）
-  is_public       BOOLEAN NOT NULL DEFAULT TRUE,
-  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+  id            UUID          PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug          TEXT          NOT NULL UNIQUE,
+  name          TEXT          NOT NULL,
+  description   TEXT,
+  scenario_type scenario_type NOT NULL,
+  created_at    TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ(6) NOT NULL DEFAULT now()
 );
 
 CREATE TABLE dataset_versions (
-  id                BIGSERIAL PRIMARY KEY,
-  dataset_id        BIGINT NOT NULL REFERENCES datasets(id),
-  version           INT NOT NULL,
-  init_script_hash  CHAR(64),
-  table_manifest    JSONB NOT NULL,
-  row_count_estimate JSONB,
-  health_status     dataset_health_enum NOT NULL DEFAULT 'HEALTHY',
-  is_active         BOOLEAN NOT NULL DEFAULT TRUE,
-  created_by        BIGINT REFERENCES users(id),
-  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  id                  UUID                 PRIMARY KEY DEFAULT gen_random_uuid(),
+  dataset_id          UUID                 NOT NULL REFERENCES datasets(id) ON DELETE RESTRICT,
+  version             INT                  NOT NULL,
+  seed_script_version TEXT                 NOT NULL,
+  practice_schema_name TEXT                NOT NULL UNIQUE,      -- Practice 库 schema 名（标识符规则，见 §5.4）
+  checksum            TEXT                 NOT NULL,
+  status              dataset_version_status NOT NULL DEFAULT 'DRAFT',
+  notes               TEXT,
+  created_at          TIMESTAMPTZ(6)       NOT NULL DEFAULT now(),
+  updated_at          TIMESTAMPTZ(6)       NOT NULL DEFAULT now(),
   CONSTRAINT uq_dataset_versions UNIQUE (dataset_id, version),
-  CONSTRAINT ck_dsv_version CHECK (version >= 1),
-  CONSTRAINT ck_dsv_manifest CHECK (jsonb_typeof(table_manifest) = 'array')
+  CONSTRAINT ck_dsv_version CHECK (version > 0)
 );
-CREATE INDEX idx_dsv_dataset_active ON dataset_versions (dataset_id, is_active);
-
-CREATE TABLE problems (
-  id                 BIGSERIAL PRIMARY KEY,
-  problem_number     INT NOT NULL,
-  slug               VARCHAR(150) NOT NULL,
-  title              VARCHAR(200) NOT NULL,
-  difficulty         difficulty_enum NOT NULL,
-  status             problem_status_enum NOT NULL DEFAULT 'DRAFT',
-  version            INT NOT NULL DEFAULT 1,
-  judge_version      INT NOT NULL DEFAULT 1,
-  description        TEXT NOT NULL,           -- 含业务背景/任务/输出/排序/边界（PRD 6.2）
-  hints              JSONB,
-  explanation        TEXT,
-  starter_sql        TEXT,
-  time_limit_ms      INT NOT NULL DEFAULT 5000,
-  row_limit          INT NOT NULL DEFAULT 200,
-  max_response_bytes INT NOT NULL DEFAULT 262144,
-  is_transactional   BOOLEAN NOT NULL DEFAULT FALSE,
-  show_test_case_count BOOLEAN NOT NULL DEFAULT TRUE,
-  dataset_id         BIGINT NOT NULL REFERENCES datasets(id),
-  dataset_version_id BIGINT REFERENCES dataset_versions(id),
-  published_at       TIMESTAMPTZ,
-  created_by         BIGINT REFERENCES users(id),
-  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT uq_problems_number UNIQUE (problem_number),
-  CONSTRAINT uq_problems_slug   UNIQUE (slug),
-  CONSTRAINT ck_prob_limits CHECK (time_limit_ms BETWEEN 100 AND 60000
-                                   AND row_limit BETWEEN 1 AND 5000
-                                   AND max_response_bytes BETWEEN 1024 AND 1048576),
-  CONSTRAINT ck_prob_version  CHECK (version >= 1 AND judge_version >= 1),
-  -- 发布态必须有发布时间；数据集版本若指定必须属于同一数据集（跨表条件由触发器兜底，见 §6.4）
-  CONSTRAINT ck_prob_published CHECK (status <> 'PUBLISHED' OR published_at IS NOT NULL)
-);
-CREATE INDEX idx_problems_list    ON problems (status, difficulty, problem_number);
-CREATE INDEX idx_problems_dataset ON problems (dataset_id);
-CREATE INDEX idx_problems_updated ON problems (updated_at DESC);
-CREATE INDEX idx_problems_title_trgm ON problems USING GIN (title gin_trgm_ops); -- 搜索框模糊匹配（需 pg_trgm）
-
-CREATE TABLE problem_categories (
-  problem_id  BIGINT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
-  category_id BIGINT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
-  PRIMARY KEY (problem_id, category_id)
-);
-CREATE INDEX idx_pc_category ON problem_categories (category_id);
-
-CREATE TABLE problem_tags (
-  problem_id BIGINT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
-  tag_id     BIGINT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-  PRIMARY KEY (problem_id, tag_id)
-);
-CREATE INDEX idx_pt_tag ON problem_tags (tag_id);
 ```
 
-### 3.3 判题域
+### 3.4 题目域
 
 ```sql
-CREATE TABLE test_cases (
-  id                  BIGSERIAL PRIMARY KEY,
-  problem_id          BIGINT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
-  name                VARCHAR(150) NOT NULL,
-  kind                test_case_kind_enum NOT NULL DEFAULT 'HIDDEN',
-  init_sql            TEXT,
-  expected_columns    JSONB NOT NULL,
-  expected_rows       JSONB NOT NULL,          -- 仅服务端可读（视图脱敏，见 §7.3）
-  compare_mode        compare_mode_enum NOT NULL DEFAULT 'MULTISET',
-  require_column_names BOOLEAN NOT NULL DEFAULT TRUE,
-  numeric_tolerance   DOUBLE PRECISION,
-  is_sort_sensitive   BOOLEAN,
-  dataset_version_id  BIGINT REFERENCES dataset_versions(id),
-  sort_order          INT NOT NULL DEFAULT 0,
-  is_active           BOOLEAN NOT NULL DEFAULT TRUE,
-  created_by          BIGINT REFERENCES users(id),
-  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT ck_tc_columns CHECK (jsonb_typeof(expected_columns) = 'array'),
-  CONSTRAINT ck_tc_rows    CHECK (jsonb_typeof(expected_rows) = 'array'),
-  CONSTRAINT ck_tc_tol     CHECK (numeric_tolerance IS NULL OR numeric_tolerance >= 0),
-  -- ORDERED 比较必须声明排序敏感（PRD 7.3 一致性约束）
-  CONSTRAINT ck_tc_sort_consistency CHECK (compare_mode <> 'ORDERED' OR is_sort_sensitive IS NOT NULL)
+CREATE TABLE problems (
+  id                    UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug                  TEXT        NOT NULL UNIQUE,
+  problem_number        INT         NOT NULL UNIQUE,
+  title                 VARCHAR(200) NOT NULL,
+  difficulty            difficulty  NOT NULL,
+  description           TEXT        NOT NULL,
+  business_context      TEXT,
+  requirements          JSONB       NOT NULL,
+  expected_columns      JSONB       NOT NULL,
+  hints                 JSONB,
+  explanation           TEXT,
+  starter_sql           TEXT,
+  dataset_version_id    UUID        NOT NULL REFERENCES dataset_versions(id) ON DELETE RESTRICT,
+  time_limit_ms         INT         NOT NULL DEFAULT 5000,
+  row_limit             INT         NOT NULL DEFAULT 1000,
+  max_response_bytes    INT         NOT NULL DEFAULT 262144,
+  order_required        BOOLEAN     NOT NULL DEFAULT FALSE,
+  strict_column_names   BOOLEAN     NOT NULL DEFAULT TRUE,
+  numeric_tolerance     NUMERIC(19,4),
+  is_transactional      BOOLEAN     NOT NULL DEFAULT FALSE,
+  show_test_case_count  BOOLEAN     NOT NULL DEFAULT TRUE,
+  status                content_status NOT NULL DEFAULT 'DRAFT',
+  version               INT         NOT NULL DEFAULT 1,
+  judge_version         INT         NOT NULL DEFAULT 1,          -- 判题逻辑版本（PRD 5.6 可复现性）
+  published_at          TIMESTAMPTZ(6),
+  created_by            UUID        REFERENCES users(id) ON DELETE SET NULL,
+  updated_by            UUID        REFERENCES users(id) ON DELETE SET NULL,
+  created_at            TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  updated_at            TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  CONSTRAINT ck_prob_limits CHECK (time_limit_ms BETWEEN 500 AND 30000
+                                   AND row_limit BETWEEN 1 AND 10000
+                                   AND max_response_bytes BETWEEN 1024 AND 1048576),
+  CONSTRAINT ck_prob_version  CHECK (version >= 1 AND judge_version >= 1),
+  CONSTRAINT ck_prob_published CHECK (status <> 'PUBLISHED' OR published_at IS NOT NULL)
 );
-CREATE INDEX idx_tc_problem ON test_cases (problem_id, is_active, sort_order);
+CREATE INDEX idx_problems_status_difficulty ON problems (status, difficulty);
+CREATE INDEX idx_problems_status_number     ON problems (status, problem_number);
 
-CREATE TABLE submissions (
-  id                 BIGSERIAL PRIMARY KEY,
-  user_id            BIGINT NOT NULL REFERENCES users(id),
-  problem_id         BIGINT NOT NULL REFERENCES problems(id),
-  problem_version    INT NOT NULL,
-  judge_version      INT NOT NULL,
-  dataset_version_id BIGINT REFERENCES dataset_versions(id),
-  code               TEXT NOT NULL,
-  status             submission_status_enum NOT NULL DEFAULT 'queued',
-  passed_count       INT NOT NULL DEFAULT 0,
-  total_count        INT NOT NULL DEFAULT 0,
-  failed_case_summary JSONB,
-  duration_ms        INT,
-  queue_job_id       VARCHAR(100),
-  attempt            INT NOT NULL DEFAULT 1,
-  error_summary      TEXT,
-  judged_at          TIMESTAMPTZ,
-  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT ck_sub_counts CHECK (passed_count >= 0 AND passed_count <= GREATEST(total_count, 1) OR status NOT IN ('accepted','wrong_answer')),
-  CONSTRAINT ck_sub_duration CHECK (duration_ms IS NULL OR duration_ms >= 0),
-  CONSTRAINT ck_sub_judged   CHECK (status NOT IN ('accepted','wrong_answer','runtime_error') OR judged_at IS NOT NULL)
+CREATE TABLE problem_test_cases (
+  id             UUID                 PRIMARY KEY DEFAULT gen_random_uuid(),
+  problem_id     UUID                 NOT NULL REFERENCES problems(id) ON DELETE RESTRICT,
+  label          TEXT                 NOT NULL,
+  sort_order     INT                  NOT NULL DEFAULT 0,
+  visibility     test_case_visibility NOT NULL DEFAULT 'HIDDEN',
+  setup_sql      TEXT,
+  expected_query TEXT                 NOT NULL,                  -- 仅服务端可读（视图脱敏，见 §7.3）
+  compare_mode   compare_mode         NOT NULL DEFAULT 'UNORDERED_ROWS',
+  is_sample      BOOLEAN              NOT NULL DEFAULT FALSE,
+  timeout_ms     INT                  NOT NULL DEFAULT 5000,
+  active         BOOLEAN              NOT NULL DEFAULT TRUE,
+  created_at     TIMESTAMPTZ(6)       NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ(6)       NOT NULL DEFAULT now(),
+  CONSTRAINT ck_ptc_timeout CHECK (timeout_ms > 0)
 );
-CREATE INDEX idx_sub_user_problem    ON submissions (user_id, problem_id, created_at DESC);
-CREATE INDEX idx_sub_status          ON submissions (status, created_at)
-  WHERE status IN ('queued','running');                -- 部分索引：监控积压（高频小集合）
-CREATE INDEX idx_sub_problem_status  ON submissions (problem_id, status);
-CREATE INDEX idx_sub_user_created    ON submissions (user_id, created_at DESC); -- 最近练习/趋势
-
-CREATE TABLE test_case_results (
-  id                 BIGSERIAL PRIMARY KEY,
-  submission_id      BIGINT NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
-  test_case_id       BIGINT NOT NULL REFERENCES test_cases(id),
-  passed             BOOLEAN NOT NULL,
-  failure_kind       VARCHAR(50),
-  user_row_count     INT,
-  expected_row_count INT,
-  duration_ms        INT,
-  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT uq_tcr_sub_case UNIQUE (submission_id, test_case_id) -- 幂等重试防重写（PRD 10.3）
-);
-CREATE INDEX idx_tcr_case ON test_case_results (test_case_id);
+CREATE INDEX idx_ptc_problem_sort     ON problem_test_cases (problem_id, sort_order);
+CREATE INDEX idx_ptc_problem_visibility ON problem_test_cases (problem_id, visibility);
 ```
 
-### 3.4 进度 / 课程 / 挑战 / 历史 / 审计
+### 3.5 判题域
+
+```sql
+CREATE TABLE submissions (
+  id                 UUID              PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id            UUID              NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  problem_id         UUID              NOT NULL REFERENCES problems(id) ON DELETE RESTRICT,
+  problem_version    INT               NOT NULL,
+  judge_version      INT               NOT NULL,                 -- 判题当时的判题逻辑版本（PRD 5.6）
+  dataset_version_id UUID              NOT NULL REFERENCES dataset_versions(id) ON DELETE RESTRICT,
+  sql                TEXT              NOT NULL,
+  status             submission_status NOT NULL DEFAULT 'QUEUED',
+  queue_job_id       VARCHAR(100),
+  idempotency_key    TEXT              UNIQUE,                   -- 提交幂等键（PRD 10.3）
+  attempt            INT               NOT NULL DEFAULT 1,       -- 系统错误受控重试计数
+  client_ip          INET,
+  error_summary      TEXT,                                        -- 用户可见错误摘要（脱敏）
+  started_at         TIMESTAMPTZ(6),
+  finished_at        TIMESTAMPTZ(6),
+  duration_ms        INT,
+  created_at         TIMESTAMPTZ(6)    NOT NULL DEFAULT now(),
+  updated_at         TIMESTAMPTZ(6)    NOT NULL DEFAULT now(),
+  CONSTRAINT ck_sub_finished CHECK (finished_at IS NULL OR started_at IS NULL OR finished_at >= started_at),
+  CONSTRAINT ck_sub_duration CHECK (duration_ms IS NULL OR duration_ms >= 0)
+);
+CREATE INDEX idx_submissions_user_created  ON submissions (user_id, created_at DESC);
+CREATE INDEX idx_submissions_problem_status ON submissions (problem_id, status);
+CREATE INDEX idx_submissions_status_created ON submissions (status, created_at)
+  WHERE status IN ('QUEUED','RUNNING');                           -- 部分索引：监控积压
+
+CREATE TABLE submission_results (
+  id              UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+  submission_id   UUID        NOT NULL UNIQUE REFERENCES submissions(id) ON DELETE CASCADE,
+  passed_count    INT         NOT NULL DEFAULT 0,
+  total_count     INT         NOT NULL DEFAULT 0,
+  verdict_summary JSONB,
+  error_type      TEXT,
+  error_message   TEXT,
+  worker_id       TEXT,
+  created_at      TIMESTAMPTZ(6) NOT NULL DEFAULT now()
+);
+
+CREATE TABLE submission_test_results (
+  id             UUID               PRIMARY KEY DEFAULT gen_random_uuid(),
+  submission_id  UUID               NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
+  test_case_id   UUID               NOT NULL REFERENCES problem_test_cases(id) ON DELETE RESTRICT,
+  status         test_result_status NOT NULL,
+  actual_summary JSONB,
+  duration_ms    INT,
+  created_at     TIMESTAMPTZ(6)     NOT NULL DEFAULT now(),
+  CONSTRAINT uq_str_sub_case UNIQUE (submission_id, test_case_id)  -- 幂等重试防重写（PRD 10.3）
+);
+```
+
+### 3.6 进度 / 课程 / 挑战 / Playground / 审计
 
 ```sql
 CREATE TABLE user_problem_progress (
-  user_id             BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  problem_id          BIGINT NOT NULL REFERENCES problems(id),
-  solved              BOOLEAN NOT NULL DEFAULT FALSE,
-  first_accepted_at   TIMESTAMPTZ,
-  latest_submission_id BIGINT REFERENCES submissions(id) ON DELETE SET NULL,
-  best_submission_id  BIGINT REFERENCES submissions(id) ON DELETE SET NULL,
-  attempts            INT NOT NULL DEFAULT 0,
-  updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  user_id          UUID                   NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  problem_id       UUID                   NOT NULL REFERENCES problems(id) ON DELETE RESTRICT,
+  status           problem_progress_status NOT NULL DEFAULT 'ATTEMPTED',
+  first_accepted_at TIMESTAMPTZ(6),
+  last_submitted_at TIMESTAMPTZ(6)        NOT NULL DEFAULT now(),
+  attempt_count    INT                    NOT NULL DEFAULT 0,
+  accepted_count   INT                    NOT NULL DEFAULT 0,
+  best_duration_ms INT,
+  updated_at       TIMESTAMPTZ(6)         NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, problem_id),
-  CONSTRAINT ck_upp_solved CHECK (solved = FALSE OR first_accepted_at IS NOT NULL)
+  CONSTRAINT ck_upp_accepted CHECK (status <> 'ACCEPTED' OR first_accepted_at IS NOT NULL)
 );
-CREATE INDEX idx_upp_user_solved ON user_problem_progress (user_id, solved);
 
 CREATE TABLE courses (
-  id               BIGSERIAL PRIMARY KEY,
-  slug             VARCHAR(150) NOT NULL UNIQUE,
-  title            VARCHAR(200) NOT NULL,
-  summary          TEXT,
-  difficulty       difficulty_enum NOT NULL,
-  estimated_minutes INT NOT NULL DEFAULT 0 CHECK (estimated_minutes >= 0),
-  status           problem_status_enum NOT NULL DEFAULT 'DRAFT',
-  sort_order       INT NOT NULL DEFAULT 0,
-  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+  id                UUID           PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug              TEXT           NOT NULL UNIQUE,
+  title             TEXT           NOT NULL,
+  description       TEXT,
+  difficulty        difficulty     NOT NULL,
+  estimated_minutes INT,
+  status            content_status NOT NULL DEFAULT 'DRAFT',
+  sort_order        INT            NOT NULL DEFAULT 0,
+  created_at        TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ(6) NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_courses_list ON courses (status, sort_order);
+CREATE INDEX idx_courses_status_sort ON courses (status, sort_order);
 
 CREATE TABLE lessons (
-  id              BIGSERIAL PRIMARY KEY,
-  course_id       BIGINT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
-  slug            VARCHAR(150) NOT NULL UNIQUE,
-  title           VARCHAR(200) NOT NULL,
-  content_markdown TEXT NOT NULL,
-  "order"         INT NOT NULL CHECK ("order" >= 1),
-  linked_problem_ids BIGINT[] NOT NULL DEFAULT '{}',
-  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT uq_lesson_course_order UNIQUE (course_id, "order")
+  id          UUID           PRIMARY KEY DEFAULT gen_random_uuid(),
+  course_id   UUID           NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+  slug        TEXT           NOT NULL,
+  title       TEXT           NOT NULL,
+  content_md  TEXT           NOT NULL,
+  sort_order  INT            NOT NULL DEFAULT 0,
+  status      content_status NOT NULL DEFAULT 'DRAFT',
+  created_at  TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  CONSTRAINT uq_lessons_course_slug UNIQUE (course_id, slug)
 );
--- 关联题目有效性：数组外键不可用，采用触发器校验（见 §6.4）
+CREATE INDEX idx_lessons_course_sort ON lessons (course_id, sort_order);
+
+CREATE TABLE lesson_problem_links (
+  lesson_id  UUID           NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+  problem_id UUID           NOT NULL REFERENCES problems(id) ON DELETE RESTRICT,
+  created_at TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  PRIMARY KEY (lesson_id, problem_id)
+);
 
 CREATE TABLE user_lesson_progress (
-  user_id     BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  lesson_id   BIGINT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
-  completed   BOOLEAN NOT NULL DEFAULT FALSE,
-  completed_at TIMESTAMPTZ,
-  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (user_id, lesson_id)      -- 重复标记完成只更新不新增（PRD 5.8）
+  user_id      UUID           NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  lesson_id    UUID           NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+  completed_at TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, lesson_id)                -- 重复标记完成只更新不新增（PRD 5.8）
 );
-CREATE INDEX idx_ulp_lesson ON user_lesson_progress (lesson_id);
 
 CREATE TABLE challenges (
-  id               BIGSERIAL PRIMARY KEY,
-  slug             VARCHAR(150) NOT NULL UNIQUE,
-  title            VARCHAR(200) NOT NULL,
-  scenario         TEXT NOT NULL,
-  objective        TEXT NOT NULL,
-  scene            challenge_scene_enum NOT NULL,
-  difficulty       difficulty_enum NOT NULL,
-  estimated_minutes INT NOT NULL DEFAULT 0,
-  requires_order   BOOLEAN NOT NULL DEFAULT FALSE,
-  status           problem_status_enum NOT NULL DEFAULT 'DRAFT',
-  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+  id                UUID           PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug              TEXT           NOT NULL UNIQUE,
+  title             TEXT           NOT NULL,
+  description       TEXT,
+  scenario_type     scenario_type  NOT NULL,
+  difficulty        difficulty     NOT NULL,
+  estimated_minutes INT,
+  sequential        BOOLEAN        NOT NULL DEFAULT FALSE,
+  status            content_status NOT NULL DEFAULT 'DRAFT',
+  created_at        TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ(6) NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_challenges_list ON challenges (status, difficulty);
+CREATE INDEX idx_challenges_status_difficulty ON challenges (status, difficulty);
 
-CREATE TABLE challenge_problems (
-  challenge_id BIGINT NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
-  problem_id   BIGINT NOT NULL REFERENCES problems(id),
-  "order"      INT NOT NULL,
-  is_required  BOOLEAN NOT NULL DEFAULT TRUE,
-  PRIMARY KEY (challenge_id, problem_id),
-  CONSTRAINT uq_cp_order UNIQUE (challenge_id, "order")
+CREATE TABLE challenge_tasks (
+  challenge_id UUID   NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+  problem_id   UUID   NOT NULL REFERENCES problems(id) ON DELETE RESTRICT,
+  sort_order   INT    NOT NULL,
+  required     BOOLEAN NOT NULL DEFAULT TRUE,
+  CONSTRAINT uq_challenge_tasks UNIQUE (challenge_id, problem_id)
 );
+CREATE INDEX idx_challenge_tasks_sort ON challenge_tasks (challenge_id, sort_order);
 
-CREATE TABLE user_challenge_progress (
-  user_id      BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  challenge_id BIGINT NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
-  status       challenge_prog_enum NOT NULL DEFAULT 'IN_PROGRESS',
-  started_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-  completed_at TIMESTAMPTZ,
+CREATE TABLE user_challenges (
+  user_id      UUID   NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  challenge_id UUID   NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+  status       TEXT   NOT NULL DEFAULT 'IN_PROGRESS',
+  started_at   TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  completed_at TIMESTAMPTZ(6),
   PRIMARY KEY (user_id, challenge_id),
-  CONSTRAINT ck_ucp_done CHECK (status <> 'COMPLETED' OR completed_at IS NOT NULL)
+  CONSTRAINT ck_user_challenges_done CHECK (status <> 'COMPLETED' OR completed_at IS NOT NULL)
 );
 
-CREATE TABLE playground_queries (
-  id          BIGSERIAL PRIMARY KEY,
-  user_id     BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  dataset_id  BIGINT NOT NULL,               -- 逻辑引用 datasets(id)（保留策略删除数据集时不级联）
-  sql         TEXT NOT NULL,
-  success     BOOLEAN NOT NULL,
-  row_count   INT,
-  truncated   BOOLEAN NOT NULL DEFAULT FALSE,
-  duration_ms INT,
-  error_kind  VARCHAR(50),
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+CREATE TABLE user_challenge_tasks (
+  user_id     UUID           NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  task_id     UUID           NOT NULL REFERENCES challenge_tasks(challenge_id, problem_id) ON DELETE CASCADE,
+  completed_at TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, task_id)
 );
-CREATE INDEX idx_pgq_user_time ON playground_queries (user_id, created_at DESC);
+
+CREATE TABLE user_playground_queries (
+  id                UUID           PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id           UUID           NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  dataset_version_id UUID          NOT NULL REFERENCES dataset_versions(id) ON DELETE RESTRICT,
+  sql               TEXT           NOT NULL,
+  row_count         INT,
+  duration_ms       INT,
+  success           BOOLEAN        NOT NULL,
+  truncated         BOOLEAN        NOT NULL DEFAULT FALSE,
+  error_message     TEXT,
+  created_at        TIMESTAMPTZ(6) NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_user_playground_queries_user_created ON user_playground_queries (user_id, created_at DESC);
 -- 可选：按月分区 + 定时 DROP 旧分区实现保留策略（PRD 5.7）
 
 CREATE TABLE audit_logs (
-  id          BIGSERIAL PRIMARY KEY,
-  actor_id    BIGINT REFERENCES users(id),
-  action      VARCHAR(100) NOT NULL,
-  target_type VARCHAR(50) NOT NULL,
-  target_id   BIGINT,
-  summary     JSONB NOT NULL,
-  ip          INET,
-  request_id  VARCHAR(64),
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+  id            UUID           PRIMARY KEY DEFAULT gen_random_uuid(),
+  actor_id      UUID           REFERENCES users(id) ON DELETE SET NULL,
+  action        TEXT           NOT NULL,
+  resource_type TEXT           NOT NULL,
+  resource_id   TEXT           NOT NULL,
+  summary       JSONB          NOT NULL,
+  request_id    VARCHAR(64),
+  ip            INET,
+  created_at    TIMESTAMPTZ(6) NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_audit_actor_time ON audit_logs (actor_id, created_at DESC);
-CREATE INDEX idx_audit_target     ON audit_logs (target_type, target_id);
+CREATE INDEX idx_audit_logs_actor_created ON audit_logs (actor_id, created_at DESC);
+CREATE INDEX idx_audit_logs_resource      ON audit_logs (resource_type, resource_id);
 
 ---
 
@@ -1307,7 +1356,7 @@ CREATE SCHEMA IF NOT EXISTS hr;
 SET search_path TO hr;
 
 CREATE TABLE departments (
-  department_id SERIAL PRIMARY KEY,
+  department_id BIGSERIAL PRIMARY KEY,
   name          VARCHAR(100) NOT NULL UNIQUE,
   budget        NUMERIC(14,2) CHECK (budget >= 0)
 );
@@ -1463,12 +1512,12 @@ CREATE INDEX idx_claim_status ON insurance_claims (status, filed_date); -- Loss 
 
 | datasets.slug | practice_schema | 覆盖表 | 建议题号段 |
 |---|---|---|---|
-| `ecom-core` | `ecom` | users, addresses, categories, products, orders, order_items, payments, coupons… | 1–35 |
-| `ecom-analytics` | `ecom` | 上表 + user_events, payment_attempts, order_status_history, reviews, memberships | 36–70 |
-| `inventory-ops` | `ecom` | warehouses, inventory, inventory_logs, inventory_reservations, inventory_transfers | 51–80（含事务题） |
-| `saas-subscription` | `saas` | organizations, plans, subscriptions, subscription_events, invoices, organization_users | 60–90 |
-| `insurance-claims` | `insurance` | insurance_policies, policy_renewals, insurance_claims | 75–100 |
-| `org-hr` | `hr` | departments, employees | 21–50（递归 CTE/窗口） |
+| `ecom-core` | `ecom` | users, addresses, categories, products, orders, order_items, payments, coupons… | 1–20（基础题） |
+| `org-hr` | `hr` | departments, employees | 21–35（递归 CTE/窗口） |
+| `ecom-analytics` | `ecom` | 上表 + user_events, payment_attempts, order_status_history, reviews, memberships | 36–55（中级分析题） |
+| `inventory-ops` | `ecom` | warehouses, inventory, inventory_logs, inventory_reservations, inventory_transfers | 56–70（含事务题） |
+| `saas-subscription` | `saas` | organizations, plans, subscriptions, subscription_events, invoices, organization_users | 71–85 |
+| `insurance-claims` | `insurance` | insurance_policies, policy_renewals, insurance_claims | 86–100 |
 
 ---
 
@@ -1480,12 +1529,12 @@ CREATE INDEX idx_claim_status ON insurance_claims (status, filed_date); -- Loss 
 erDiagram
     users ||--o{ user_roles : "has"
     roles ||--o{ user_roles : "grants"
-    users ||--o{ refresh_tokens : "sessions"
+    users ||--o{ sessions : "sessions"
     users ||--o{ submissions : "submits"
     users ||--o{ user_problem_progress : "tracks"
     users ||--o{ user_lesson_progress : "learns"
-    users ||--o{ user_challenge_progress : "plays"
-    users ||--o{ playground_queries : "runs"
+    users ||--o{ user_challenges : "plays"
+    users ||--o{ user_playground_queries : "runs"
     users ||--o{ audit_logs : "acts"
 
     categories ||--o{ categories : "parent"
@@ -1495,34 +1544,35 @@ erDiagram
     problems ||--o{ problem_tags : ""
 
     datasets ||--o{ dataset_versions : "versioned"
-    datasets ||--o{ problems : "backs"
     dataset_versions ||--o{ problems : "pinned"
-    dataset_versions ||--o{ test_cases : "pins"
     dataset_versions ||--o{ submissions : "executed-on"
 
-    problems ||--o{ test_cases : "defines"
+    problems ||--o{ problem_test_cases : "defines"
     problems ||--o{ submissions : "targeted"
-    submissions ||--o{ test_case_results : "per-case"
-    test_cases ||--o{ test_case_results : "compared"
+    submissions ||--o| submission_results : "result"
+    submissions ||--o{ submission_test_results : "per-case"
+    problem_test_cases ||--o{ submission_test_results : "compared"
     problems ||--o{ user_problem_progress : "solved?"
-    submissions ||--o| user_problem_progress : "best"
 
     courses ||--o{ lessons : "chapters"
+    lessons ||--o{ lesson_problem_links : "links"
+    problems ||--o{ lesson_problem_links : "member"
     lessons ||--o{ user_lesson_progress : "completed?"
-    challenges ||--o{ challenge_problems : "contains"
-    problems ||--o{ challenge_problems : "member"
-    challenges ||--o{ user_challenge_progress : "status"
+    challenges ||--o{ challenge_tasks : "contains"
+    problems ||--o{ challenge_tasks : "member"
+    challenges ||--o{ user_challenges : "status"
+    challenge_tasks ||--o{ user_challenge_tasks : "per-task"
 ```
 
 ### 5.2 核心判题链路（时序 → 表）
 
 ```mermaid
 flowchart LR
-    A[用户 Submit] --> B[(submissions\nstatus=queued)]
+    A[用户 Submit] --> B[(submissions\nstatus=QUEUED)]
     B --> C[BullMQ Worker]
-    C --> D[(test_cases\n+ dataset_versions)]
+    C --> D[(problem_test_cases\n+ dataset_versions)]
     D --> E[Practice Sandbox 执行]
-    E --> F[(test_case_results)]
+    E --> F[(submission_test_results)]
     F --> G[(submissions\naccepted/wrong_answer/\nruntime_error/system_error)]
     G --> H[(user_problem_progress\nsolved/attempts)]
     H --> I[Dashboard/Progress 聚合]
@@ -1572,20 +1622,20 @@ erDiagram
 | 主体 | 关系 | 客体 | 基数 | 实现 | 删除策略 |
 |---|---|---|---|---|---|
 | users | 拥有 | user_roles ↔ roles | M:N | 联结表复合主键 | CASCADE（用户删则授权删） |
-| users | 会话 | refresh_tokens | 1:N | FK user_id | CASCADE |
+| users | 会话 | sessions | 1:N | FK user_id | CASCADE |
 | users | 提交 | submissions | 1:N | FK user_id | RESTRICT（保留判题档案） |
 | users | 进度 | user_problem_progress | 1:N | 复合 PK(user,problem) | CASCADE |
 | categories | 父子 | categories | 1:N 自引用 | parent_id SET NULL | 父删子提升 |
 | problems | 分类 | categories | M:N | problem_categories | CASCADE（题删关联删） |
 | problems | 知识点 | tags | M:N | problem_tags | CASCADE |
 | datasets | 版本 | dataset_versions | 1:N | UNIQUE(dataset_id,version) | RESTRICT（版本可追溯） |
-| problems | 数据集 | datasets / dataset_versions | N:1 / N:1(可空) | 双 FK | RESTRICT |
-| problems | 用例 | test_cases | 1:N | FK problem_id | CASCADE |
-| submissions | 用例结果 | test_case_results | 1:N | UNIQUE(submission,test_case) | CASCADE |
-| user_problem_progress | 最优提交 | submissions | N:1 可空 | best_submission_id SET NULL | 提交清理不断链 |
-| courses | 章节 | lessons | 1:N | UNIQUE(course_id,order) | CASCADE |
-| lessons | 关联题目 | problems | 1:N 数组 | linked_problem_ids BIGINT[] + 触发器校验 | 应用层软校验 |
-| challenges | 子题 | problems | M:N 有序 | challenge_problems(order,is_required) | CASCADE(挑战侧) |
+| problems | 数据集 | dataset_versions | N:1 | FK dataset_version_id | RESTRICT |
+| problems | 用例 | problem_test_cases | 1:N | FK problem_id | RESTRICT |
+| submissions | 结果 | submission_results | 1:1 | UNIQUE(submission_id) | CASCADE |
+| submissions | 用例结果 | submission_test_results | 1:N | UNIQUE(submission,test_case) | CASCADE |
+| courses | 章节 | lessons | 1:N | UNIQUE(course_id,slug) | CASCADE |
+| lessons | 关联题目 | problems | M:N | lesson_problem_links 联结表 | RESTRICT（题侧） |
+| challenges | 子题 | problems | M:N 有序 | challenge_tasks(sort_order,required) | CASCADE(挑战侧) |
 
 **Practice Database（教学域内关系，均为演示外键，沙箱只读）**
 
@@ -1600,7 +1650,7 @@ erDiagram
 
 ### 5.5 分模块 ER 小图（并入 gemini 方案）
 
-> 三张分域小图取自 gemini 方案，实体名已对齐本文档表名口径（会话表按基线 DDL 作 `refresh_tokens`，即第 2 章 kimi 版的 `sessions` 模型；课程/挑战关联表对齐为 `lesson_problem_links`、`challenge_tasks`、`user_challenges`），并移除本文档 schema 中不存在的 `user_problem_drafts`。
+> 三张分域小图取自 gemini 方案，实体名已对齐本文档 §2/§3 表名口径（会话表统一为 `sessions`；课程/挑战关联表对齐为 `lesson_problem_links`、`challenge_tasks`、`user_challenges`），并移除本文档 schema 中不存在的 `user_problem_drafts`。
 
 #### 5.5.1 用户、权限与审计域
 
@@ -1608,44 +1658,50 @@ erDiagram
 erDiagram
     users ||--o{ user_roles : "拥有"
     roles ||--o{ user_roles : "分配给"
-    users ||--o{ refresh_tokens : "持有会话"
+    users ||--o{ sessions : "持有会话"
     users ||--o{ audit_logs : "触发操作"
 
     users {
         uuid id PK
-        string email UK
+        citext email UK
         string password_hash
         string name
+        string avatar_url
         string timezone
-        jsonb editor_preferences
+        jsonb editor_settings
         enum status
         timestamptz created_at
     }
     roles {
         uuid id PK
-        string code UK
-        string name
+        enum name UK
+        timestamptz created_at
     }
     user_roles {
         uuid user_id PK,FK
         uuid role_id PK,FK
-        timestamptz assigned_at
+        uuid granted_by_id FK
+        timestamptz created_at
     }
-    refresh_tokens {
+    sessions {
         uuid id PK
         uuid user_id FK
-        string token_hash UK
+        string refresh_token_hash UK
+        uuid family_id
         timestamptz expires_at
         timestamptz revoked_at
+        inet ip
+        timestamptz created_at
     }
     audit_logs {
         uuid id PK
         uuid actor_id FK
         string action
-        string entity_type
-        string entity_id
-        jsonb changes
-        string ip_address
+        string resource_type
+        string resource_id
+        jsonb summary
+        string request_id
+        inet ip
         timestamptz created_at
     }
 ```
@@ -1671,16 +1727,18 @@ erDiagram
         uuid id PK
         string slug UK
         string name
-        enum domain
-        boolean is_active
+        enum scenario_type
+        timestamptz created_at
     }
     dataset_versions {
         uuid id PK
         uuid dataset_id FK
-        string version
-        string db_schema_name
-        jsonb schema_metadata
-        boolean is_published
+        int version
+        string seed_script_version
+        string practice_schema_name UK
+        string checksum
+        enum status
+        timestamptz created_at
     }
     problems {
         uuid id PK
@@ -1691,34 +1749,47 @@ erDiagram
         enum status
         uuid dataset_version_id FK
         int version
-        jsonb judge_config
+        int judge_version
+        int time_limit_ms
+        int row_limit
+        int max_response_bytes
+        timestamptz created_at
     }
     problem_test_cases {
         uuid id PK
         uuid problem_id FK
-        string name
-        boolean is_hidden
-        int order_index
+        string label
+        enum visibility
+        int sort_order
         text setup_sql
-        text expected_sql
-        jsonb expected_result
+        text expected_query
+        enum compare_mode
+        boolean is_sample
+        int timeout_ms
+        boolean active
+        timestamptz created_at
     }
     submissions {
         uuid id PK
         uuid user_id FK
         uuid problem_id FK
         int problem_version
-        text sql_code
+        int judge_version
+        uuid dataset_version_id FK
+        text sql
         enum status
-        int execution_time_ms
+        string idempotency_key UK
+        int duration_ms
+        timestamptz created_at
     }
     submission_results {
         uuid id PK
         uuid submission_id UK,FK
-        int passed_cases
-        int total_cases
-        jsonb case_details
+        int passed_count
+        int total_count
+        jsonb verdict_summary
         text error_message
+        timestamptz created_at
     }
 ```
 
@@ -1746,22 +1817,28 @@ erDiagram
         string title
         enum difficulty
         enum status
+        int sort_order
+        timestamptz created_at
     }
     lessons {
         uuid id PK
         uuid course_id FK
         string slug
         string title
-        int order_index
+        text content_md
+        int sort_order
+        enum status
+        timestamptz created_at
     }
     challenges {
         uuid id PK
         string slug UK
         string title
-        enum domain
+        enum scenario_type
         enum difficulty
-        boolean is_sequential
+        boolean sequential
         enum status
+        timestamptz created_at
     }
 ```
 
@@ -1773,31 +1850,30 @@ erDiagram
 
 | # | 索引 | 表(列) | 服务的 API/页面 | 类型 |
 |---|---|---|---|---|
-| 1 | uq_users_email | users(email) | 登录、注册查重 | UNIQUE |
-| 2 | idx_problems_list | problems(status,difficulty,problem_number) | `GET /problems` 默认筛选+排序 | B-tree 复合 |
+| 1 | uq_users_email | users(email) | 登录、注册查重 | UNIQUE (citext) |
+| 2 | idx_problems_status_difficulty / idx_problems_status_number | problems(status,difficulty) / (status,problem_number) | `GET /problems` 默认筛选+排序 | B-tree 复合 |
 | 3 | idx_problems_slug | problems(slug) UNIQUE | `GET /problems/:slug` | UNIQUE |
-| 4 | idx_problems_title_trgm | problems(title) GIN(trgm) | 搜索框模糊搜索 | GIN |
-| 5 | idx_pc_category / idx_pt_tag | 联结表反查列 | 分类/知识点筛选（多筛选 AND） | B-tree |
-| 6 | idx_sub_user_problem | submissions(user_id,problem_id,created_at DESC) | 题目详情 Submission History | B-tree 复合 |
-| 7 | idx_sub_user_created | submissions(user_id,created_at DESC) | Dashboard 最近练习、7/30 天趋势 | B-tree |
-| 8 | idx_sub_status (partial WHERE status IN ('queued','running')) | submissions | 管理后台队列积压监控 | 部分索引 |
-| 9 | idx_sub_problem_status | submissions(problem_id,status) | 通过率/失败热题统计 | B-tree |
-| 10 | idx_upp_user_solved | user_problem_progress(user_id,solved) | 已完成题目数、状态筛选 | B-tree |
-| 11 | uq_tcr_sub_case | test_case_results(submission_id,test_case_id) | Worker 幂等写入 | UNIQUE |
-| 12 | idx_dsv_dataset_active | dataset_versions(dataset_id,is_active) | 题目定位 active 版本 | B-tree |
-| 13 | idx_courses_list / uq_lesson_course_order | courses/lessons | 课程列表与章节顺序 | B-tree/UNIQUE |
-| 14 | idx_pgq_user_time | playground_queries(user_id,created_at DESC) | Playground 历史（按用户隔离） | B-tree |
-| 15 | idx_audit_actor_time / idx_audit_target | audit_logs | 管理审计检索 | B-tree |
-| 16 | idx_sessions_user_exp | refresh_tokens(user_id,expires_at) | 会话撤销/续期 | B-tree |
+| 4 | idx_problem_categories_cat / idx_problem_tags_tag | 联结表反查列 | 分类/知识点筛选（多筛选 AND） | B-tree |
+| 5 | idx_submissions_user_created | submissions(user_id,created_at DESC) | 题目详情 Submission History、Dashboard 最近练习 | B-tree 复合 |
+| 6 | idx_submissions_status_created (partial WHERE status IN ('QUEUED','RUNNING')) | submissions | 管理后台队列积压监控 | 部分索引 |
+| 7 | idx_submissions_problem_status | submissions(problem_id,status) | 通过率/失败热题统计 | B-tree |
+| 8 | uq_str_sub_case | submission_test_results(submission_id,test_case_id) | Worker 幂等写入 | UNIQUE |
+| 9 | idx_ptc_problem_sort / idx_ptc_problem_visibility | problem_test_cases(problem_id,sort_order) / (problem_id,visibility) | 判题用例加载 | B-tree |
+| 10 | idx_user_roles_role | user_roles(role_id,user_id) | 按角色反查用户 | B-tree |
+| 11 | idx_sessions_user_revoked / idx_sessions_family | sessions(user_id,revoked_at) / (family_id) | 会话撤销/重用检测 | B-tree |
+| 12 | idx_user_playground_queries_user_created | user_playground_queries(user_id,created_at DESC) | Playground 历史（按用户隔离） | B-tree |
+| 13 | idx_audit_logs_actor_created / idx_audit_logs_resource | audit_logs | 管理审计检索 | B-tree |
+| 14 | idx_lessons_course_sort | lessons(course_id,sort_order) | 课程章节顺序 | B-tree |
+| 15 | idx_challenge_tasks_sort | challenge_tasks(challenge_id,sort_order) | 挑战任务顺序 | B-tree |
 
 ### 6.2 索引设计原则
 
-1. **复合索引列序 = 等值列在前、范围/排序列在后**：如 `(user_id, problem_id, created_at DESC)` 同时服务"某题历史"和"最近活动"前缀。
-2. **部分索引收窄热点小集合**：`queued/running` 提交占比低但查询频繁（监控），全量索引浪费；同理 `is_active=FALSE` 用户。
-3. **覆盖 Dashboard 聚合**：`idx_sub_user_created` 使"最近 N 条提交"走 Index Only Scan（created_at、id 均在索引中）；通过率类聚合可加 `(user_id, status)` INCLUDE (problem_id) 作为 P1 优化。
-4. **大表预留分区**：`playground_queries`、`audit_logs`、`submissions`（预计年增百万级）按月 `RANGE (created_at)` 分区为 P2 选项；分区后唯一键需含分区键，届时以 `(submission_id, test_case_id, created_at)` 调整（同时间写入约束可放宽为应用层幂等锁）。
+1. **复合索引列序 = 等值列在前、范围/排序列在后**：如 `(user_id, created_at DESC)` 同时服务"某用户最近提交"和"Dashboard 活动流"前缀。
+2. **部分索引收窄热点小集合**：`QUEUED/RUNNING` 提交占比低但查询频繁（监控），全量索引浪费；同理 `status='DISABLED'` 用户。
+3. **覆盖 Dashboard 聚合**：`idx_submissions_user_created` 使"最近 N 条提交"走 Index Only Scan（created_at、id 均在索引中）；通过率类聚合可加 `(user_id, status)` INCLUDE (problem_id) 作为 P1 优化。
+4. **大表预留分区**：`user_playground_queries`、`audit_logs`、`submissions`（预计年增百万级）按月 `RANGE (created_at)` 分区为 P2 选项；分区后唯一键需含分区键，届时以 `(submission_id, test_case_id, created_at)` 调整（同时间写入约束可放宽为应用层幂等锁）。
 5. **Practice 库索引**：只为"高频题型的正确姿势"建索引（时间、外键、状态），并**故意保留若干无索引列**（如 `orders.channel`）供高级题讲解全表扫描 vs Index Scan。教学环境优先可解释性。
-6. **性能目标对照（PRD 10.2）**：题目列表分页 P95 ≤ 500ms 依赖 #2/#4/#5；Dashboard 聚合避免全量扫描依赖 #7/#10；SQL 执行超时由 `statement_timeout` 兜底而非索引。
+6. **性能目标对照（PRD 10.2）**：题目列表分页 P95 ≤ 500ms 依赖 #2/#3/#4；Dashboard 聚合避免全量扫描依赖 #5；SQL 执行超时由 `statement_timeout` 兜底而非索引。
 
 ### 6.3 Practice 库关键索引
 
@@ -1832,24 +1908,11 @@ CREATE CONSTRAINT TRIGGER trg_prob_dataset_version
 -- 2) updated_at 自动维护（Prisma @updatedAt 之外的 DB 级兜底，供直接 SQL 操作）
 CREATE FUNCTION touch_updated_at() RETURNS trigger AS $$
 BEGIN NEW.updated_at = now(); RETURN NEW; END $$ LANGUAGE plpgsql;
--- 对 users/problems/submissions/test_cases/courses/challenges 挂
+-- 对 users/problems/submissions/problem_test_cases/courses/challenges 挂
 -- BEFORE UPDATE FOR EACH ROW 触发器（脚本循环创建，略）
 
--- 3) lessons.linked_problem_ids 有效性（PRD 5.8：引用题目必须存在）
-CREATE FUNCTION chk_lesson_problems() RETURNS trigger AS $$
-BEGIN
-  IF EXISTS (
-    SELECT 1 FROM unnest(NEW.linked_problem_ids) pid
-    WHERE NOT EXISTS (SELECT 1 FROM problems p WHERE p.id = pid)) THEN
-    RAISE EXCEPTION 'lesson references nonexistent problem';
-  END IF;
-  RETURN NEW;
-END $$ LANGUAGE plpgsql;
-CREATE TRIGGER trg_lesson_problems BEFORE INSERT OR UPDATE ON lessons
-  FOR EACH ROW EXECUTE FUNCTION chk_lesson_problems();
-
--- 4) 进度守恒（可选，Worker 事务内保证；DB 触发器作最后防线）：
---    submissions 首次转 accepted 时 UPSERT user_problem_progress(solved=TRUE)
+-- 3) 进度守恒（可选，Worker 事务内保证；DB 触发器作最后防线）：
+--    submissions 首次转 ACCEPTED 时 UPSERT user_problem_progress(status=ACCEPTED)
 --    由应用层事务完成，避免触发器隐蔽副作用；见 §6.5。
 ```
 
@@ -1857,9 +1920,9 @@ CREATE TRIGGER trg_lesson_problems BEFORE INSERT OR UPDATE ON lessons
 
 Worker 在**单个 Platform 事务**内：
 
-1. `INSERT ... ON CONFLICT (submission_id, test_case_id)` 写 `test_case_results`（幂等，重试不重复计分，PRD 验收 5.12-D）；
-2. 更新 `submissions` 终态字段与 `judged_at`；
-3. 若终态非 `system_error/cancelled`：`user_problem_progress.attempts += 1`；若 `accepted` 且 `solved=FALSE`：置 `solved=TRUE, first_accepted_at=now()`（同一题多次通过只计一次，PRD 12）。
+1. `INSERT ... ON CONFLICT (submission_id, test_case_id)` 写 `submission_test_results`（幂等，重试不重复计分，PRD 验收 5.12-D）；
+2. 更新 `submissions` 终态字段与 `finished_at`；写 `submission_results` 摘要；
+3. 若终态非 `SYSTEM_ERROR/CANCELLED`：`user_problem_progress.attempt_count += 1`；若 `ACCEPTED` 且 `status <> 'ACCEPTED'`：置 `status=ACCEPTED, first_accepted_at=now()`（同一题多次通过只计一次，PRD 12）。
 
 ---
 
@@ -1900,14 +1963,14 @@ Worker 在**单个 Platform 事务**内：
 
 ### 7.4 隐藏测试用例的库侧防线
 
-1. 表侧：`test_cases.expected_rows / init_sql` 仅 `app_platform` 可 SELECT；
+1. 表侧：`problem_test_cases.expected_query / setup_sql` 仅 `app_platform` 可 SELECT；
 2. API 侧（面向用户的只读视图）：
 
 ```sql
 CREATE VIEW v_public_test_cases AS
-SELECT id, problem_id, name, kind, compare_mode, sort_order
-FROM test_cases
-WHERE kind = 'SAMPLE' AND is_active;   -- 隐藏用例整行不可见
+SELECT id, problem_id, label, compare_mode, sort_order, is_sample
+FROM problem_test_cases
+WHERE visibility = 'PUBLIC' AND active;   -- 隐藏用例整行不可见
 GRANT SELECT ON v_public_test_cases TO app_platform; -- 控制器层只查视图
 ```
 
@@ -1917,33 +1980,33 @@ GRANT SELECT ON v_public_test_cases TO app_platform; -- 控制器层只查视图
 
 | 数据 | 保留 | 手段 |
 |---|---|---|
-| refresh_tokens | 过期后 30 天可清 | 定时任务 DELETE WHERE expires_at < now()-30d |
-| playground_queries | 90 天（PRD 5.7 保留策略） | 分区 DROP 或批删 |
-| submissions / results | **永久**（判题档案，PRD 16.3） | 不清理；冷数据可归档表空间 |
+| sessions | 过期后 30 天可清 | 定时任务 DELETE WHERE expires_at < now()-30d |
+| user_playground_queries | 90 天（PRD 5.7 保留策略） | 分区 DROP 或批删 |
+| submissions / submission_results / submission_test_results | **永久**（判题档案，PRD 16.3） | 不清理；冷数据可归档表空间 |
 | audit_logs | ≥1 年 | 分区 + 归档 |
 | 账号删除（若开放） | 用户数据匿名化：email/name 置哈希占位，submissions 保留但脱敏 user 关联 | 软删除流程 |
 
 ## 8. 与 PRD 的验收对照（数据库视角）
 
 - [x] 两类数据库物理隔离、Prisma 仅接 Platform（§1.1、§7.4-§7.5 及第 3/4 章 DDL GRANT）
-- [x] 判题七态完整建模，system_error 不污染通过率（§2 枚举、§7.6 口径）
-- [x] 提交记录锁定题目版本/判题版本/数据集版本，历史可复现（§3.3 submissions 冗余列）
-- [x] 隐藏测试数据服务端隔离（§7.5 视图 + 权限）
-- [x] 多重集合比较、排序敏感、数值容差按题配置（§3.3 test_cases 列）
+- [x] 判题七态完整建模，SYSTEM_ERROR 不污染通过率（§2 枚举、§6.5 口径）
+- [x] 提交记录锁定题目版本/判题版本/数据集版本，历史可复现（§3.5 submissions 冗余列）
+- [x] 隐藏测试数据服务端隔离（§7.4 视图 + 权限）
+- [x] 多重集合比较、排序敏感、数值容差按题配置（§3.4 problem_test_cases 列）
 - [x] 事务类题专用隔离执行位（problems.is_transactional + §7.4 sandbox_ro/sandbox_txn）
-- [x] 完成状态唯一键防重复计数（§3.4 复合 PK；§6.5 事务）
-- [x] 审计日志不可变、RBAC、会话轮换支撑（§3.1、§3.4）
-- [x] PRD 8.2 全部 17 张核心表 + 8.3 业务表/扩展表齐备（§3、§4）
-- [x] 数据集版本化与健康检查字段（§3.2 dataset_versions）
+- [x] 完成状态唯一键防重复计数（§3.6 复合 PK；§6.5 事务）
+- [x] 审计日志不可变、RBAC、会话轮换支撑（§3.1、§3.6）
+- [x] PRD 8.2 全部核心表 + 8.3 业务表/扩展表齐备（§3、§4）
+- [x] 数据集版本化与健康检查字段（§3.3 dataset_versions）
 
 ## 9. 演进路线（数据库侧）
 
 | 阶段 | 数据库工作 |
 |---|---|
 | Phase 0 | Platform 基线迁移；Practice `ecom`/`hr` 两数据集 v1 |
-| Phase 2 | 题库域（problems/datasets/test_cases）+ 管理后台写入路径 |
-| Phase 3 | `sandbox_ro` 角色、statement_timeout、playground_queries |
-| Phase 4 | submissions/test_case_results、BullMQ 幂等键、部分索引上线 |
+| Phase 2 | 题库域（problems/datasets/problem_test_cases）+ 管理后台写入路径 |
+| Phase 3 | `sandbox_ro` 角色、statement_timeout、user_playground_queries |
+| Phase 4 | submissions/submission_results/submission_test_results、BullMQ 幂等键、部分索引上线 |
 | Phase 5 | 进度/课程域、user_daily_stats 预聚合评估 |
 | Phase 6 | saas/insurance 数据集、事务题一次性容器库、分区策略 |
 | Phase 7 | 备份（pgBackRest PITR）、只读副本分流 Dashboard 聚合 |
@@ -1955,7 +2018,7 @@ GRANT SELECT ON v_public_test_cases TO app_platform; -- 控制器层只查视图
 
 ## 附录 A：qianwen 基线原 Prisma Schema 存档
 
-> 以下为本版合并前 qianwen 基线的第 2 章原文，保留以供溯源比对；正式使用请以第 2 章（kimi 版）为准。
+> **注意**：以下为本版合并前 qianwen 基线的第 2 章原文，保留以供溯源比对。**正式使用请以第 2 章（kimi 版）为准**，第 2 章已补充 PRD 要求的字段（judge_version、family_id、avatar_url、editor_settings、request_id、truncated 等）并统一为 UUID 主键与 BASIC/INTERMEDIATE/ADVANCED 难度枚举。
 
 ### A.1 Platform Database — Prisma Schema
 

@@ -1,12 +1,13 @@
 # SQL Mastery --- 产品需求文档（PRD）
 
-> 文档版本：1.0\
+> 文档版本：1.1\
 > 文档状态：开发基线\
 > 产品类型：PostgreSQL 在线学习与 SQL 实战练习平台\
 > 目标读者：产品、前端、后端、测试及项目维护人员\
 > 技术方案基线：Next.js 16 +
 > TypeScript、NestJS、Prisma、PostgreSQL、pnpm Workspace、Redis +
 > BullMQ（异步判题阶段引入）
+> 数据库设计权威文档：`DATABASE_DESIGN.md`
 
 ------------------------------------------------------------------------
 
@@ -50,8 +51,8 @@ MVP 必须形成完整学习闭环：
 注册/登录 → 浏览题目 → 查看题目和表结构 → 编写 SQL → 执行查询 → 提交答案
 → 自动判题 → 查看结果 → 保存成绩 → 查看个人进度。
 
-首期建议开放全部 20
-道基础题，以及经过验证的一部分中级题。高级题可以先展示为规划题目或逐批开放。100
+首期开放全部 20 道基础题和全部 30
+道中级题。高级题可以先展示为规划题目或逐批开放。100
 道题目是题库内容目标，不意味着第一版必须全部完成测试数据和判题用例。
 
 ------------------------------------------------------------------------
@@ -91,7 +92,7 @@ MVP 必须形成完整学习闭环：
 2.  用户只能读取自己的提交、进度和个人设置。
 3.  普通用户不得调用管理接口。
 4.  管理员操作必须记录审计日志。
-5.  任何租户/组织相关数据查询必须在服务端执行租户范围校验；不能信任客户端传入的
+5.  若未来引入组织概念，需在服务端执行租户范围校验；不能信任客户端传入的
     `organizationId`。
 
 ------------------------------------------------------------------------
@@ -194,7 +195,7 @@ Run 历史由产品设置决定；MVP
 8.  Submission 状态更新为 `accepted` 或
     `wrong_answer`；基础设施错误应标记为
     `system_error`，不能误判成用户答案错误。
-9.  前端轮询或通过实时机制获取结果。
+9.  前端通过轮询获取结果（MVP 采用轮询方案，轮询间隔 2 秒，最长等待 30 秒后提示用户手动刷新；Phase 6+ 可升级为 WebSocket/SSE 实时推送）。
 10. 用户查看结果，系统更新个人题目进度。
 
 ### 4.4 判题状态
@@ -226,7 +227,7 @@ Run 历史由产品设置决定；MVP
 1.  Hero
     区：产品名称、简短价值说明、"开始练习"主按钮、"浏览题库"次按钮。
 2.  平台能力介绍：SQL 学习、在线编辑器、自动判题、进度追踪。
-3.  学习路径：基础 20 题、中级 30 题、高级 50 题。
+3.  学习路径：基础 20 题（已开放）、中级 30 题（已开放）、高级 50 题（规划中）。数字与 §6.1 题库规划完全对齐。
 4.  商业场景展示：电商、支付、库存、SaaS、保险。
 5.  技术和数据库说明：平台使用 PostgreSQL。
 6.  页脚：文档、项目介绍、版权信息。
@@ -301,7 +302,7 @@ Run 历史由产品设置决定；MVP
 -   Email 输入框。
 -   Password 输入框。
 -   显示/隐藏密码。
--   Remember me（若采用持久会话）。
+-   Remember me 复选框（勾选后延长 Refresh Token 有效期至 30 天）。
 -   登录按钮。
 -   注册入口。
 -   忘记密码入口（如首期实现）。
@@ -316,12 +317,12 @@ Run 历史由产品设置决定；MVP
 
 ### 业务规则
 
--   优先使用安全的 HttpOnly、Secure（生产环境）、SameSite Cookie
-    管理会话；若采用 Token 方案，必须定义 Refresh Token
-    轮换、撤销和存储策略。
+-   采用 HttpOnly Cookie + Refresh Token 轮换方案管理会话。Access Token 存储在内存中（不持久化），Refresh Token 存储在 HttpOnly、Secure（生产环境）、SameSite=Strict Cookie 中。
+-   Session 有效期：Access Token 15 分钟，Refresh Token 7 天。勾选 Remember me 时 Refresh Token 有效期延长至 30 天。
+-   Refresh Token 轮换：每次使用 Refresh Token 刷新时，旧 Token 立即失效，签发新 Token。若检测到已失效的 Refresh Token 被重复使用，应撤销该用户所有会话（Token 泄露防护）。
 -   不建议将长期 Refresh Token 存储在 `localStorage`。
--   登录失败提示保持适度通用。
--   登录接口应有速率限制和必要的暴力破解防护。
+-   登录失败提示保持适度通用（如"邮箱或密码不正确"），不区分"邮箱不存在"和"密码错误"。
+-   登录接口速率限制：同一 IP 5 次/分钟，超出后返回 429 并提示稍后重试。
 
 ### 验收标准
 
@@ -330,7 +331,9 @@ Run 历史由产品设置决定；MVP
 -   [ ] 未登录用户访问受保护页面时被引导登录。
 -   [ ] 登录成功后用户菜单正确显示。
 -   [ ] 退出后会话失效，受保护 API 返回未授权。
--   [ ] Cookie/Token 不会通过普通页面内容泄露。
+-   [ ] Access Token 不会通过普通页面内容或 `localStorage` 泄露。
+-   [ ] Refresh Token 轮换后旧 Token 不可再用。
+-   [ ] Remember me 勾选后 Refresh Token 有效期为 30 天。
 
 ## 5.4 Dashboard `/dashboard`
 
@@ -359,7 +362,7 @@ Run 历史由产品设置决定；MVP
     `accepted submissions / all valid judged submissions`；排除
     `queued`、`running`、`system_error` 和取消任务。
 -   同一道题多次通过，完成题数只计一次。
--   连续学习天数按用户所在时区或统一时区计算，首期应明确采用的时区策略。
+-   连续学习天数统一按 UTC 日期计算（MVP 不做用户时区适配，后续版本可扩展为按用户本地时区）。
 -   空状态应提供明确引导，不显示误导性的 0% 或异常图表。
 
 ### 验收标准
@@ -914,7 +917,7 @@ SQL 共享同一数据库角色和执行策略。
   `tags` / `problem_tags`     知识点标签
   `datasets`                  练习数据集
   `dataset_versions`          数据集版本
-  `problem_test_cases`        判题用例元数据
+  `problem_test_cases`        判题用例元数据（表名以 DATABASE_DESIGN.md 为准）
   `submissions`               用户提交
   `submission_results`        判题结果摘要
   `user_problem_progress`     用户题目进度
@@ -959,7 +962,7 @@ SQL 共享同一数据库角色和执行策略。
   POST     `/auth/register`   注册
   POST     `/auth/login`      登录
   POST     `/auth/logout`     退出
-  POST     `/auth/refresh`    刷新会话（若采用）
+  POST     `/auth/refresh`    刷新会话（Refresh Token 轮换）
   GET      `/auth/me`         当前用户信息
 
 ### 9.2 Problems
@@ -975,9 +978,15 @@ SQL 共享同一数据库角色和执行策略。
 
   Method   Endpoint                     用途
   -------- ---------------------------- ---------------------
-  POST     `/sql/execute`               执行只读 SQL（Run）
+  POST     `/sql/execute`               执行只读 SQL（Run），请求体须带 `problemId` 或 `datasetId` 区分执行上下文
   GET      `/sql/datasets`              获取可用数据集
   GET      `/sql/datasets/:id/schema`   获取数据集 Schema
+
+`/sql/execute` 请求体参数说明： - `sql`（必填）：用户输入的 SQL 语句。 -
+`problemId`（可选）：题目 ID，表示在题目绑定的数据集上执行，适用于题目详情页的 Run
+操作。 - `datasetId`（可选）：数据集 ID，表示在指定数据集上执行，适用于 Playground
+自由练习。 - `problemId` 和 `datasetId` 至少传一个；若同时传入，以 `problemId`
+为准（题目绑定的数据集版本优先）。服务端根据上下文选择对应的数据集版本、权限范围和资源限制。
 
 ### 9.4 Submissions
 
@@ -1021,8 +1030,21 @@ SQL 共享同一数据库角色和执行策略。
 -   统一错误响应结构和错误码。
 -   所有时间字段使用 ISO 8601 格式。
 -   所有受保护接口执行身份验证和授权。
--   对 SQL 执行、登录、注册和提交接口设置速率限制。
+-   速率限制策略（MVP 基线）：
+    -   登录：同一 IP 5 次/分钟。
+    -   注册：同一 IP 3 次/小时。
+    -   SQL 执行（Run）：同一用户 30 次/分钟。
+    -   提交（Submit）：同一用户 10 次/分钟。
+    -   超出限制返回 HTTP 429，响应体包含 `retryAfter` 秒数。
+-   错误码分类规范（MVP 基线）：
+    -   `AUTH_*`：认证与授权相关（如 `AUTH_INVALID_CREDENTIALS`、`AUTH_TOKEN_EXPIRED`）。
+    -   `PROBLEM_*`：题目相关（如 `PROBLEM_NOT_FOUND`、`PROBLEM_NOT_PUBLISHED`）。
+    -   `SQL_*`：SQL 执行相关（如 `SQL_SYNTAX_ERROR`、`SQL_TIMEOUT`、`SQL_FORBIDDEN_STATEMENT`、`SQL_ROW_LIMIT_EXCEEDED`）。
+    -   `JUDGE_*`：判题相关（如 `JUDGE_SYSTEM_ERROR`、`JUDGE_DATASET_UNAVAILABLE`）。
+    -   `RATE_LIMIT_EXCEEDED`：通用速率限制。
+    -   `VALIDATION_ERROR`：请求参数校验失败。
 -   API 不返回数据库密码、内部连接字符串、完整堆栈或隐藏测试数据。
+-   首期不做国际化（i18n），界面文案使用中文，代码注释和变量名使用英文。
 
 ------------------------------------------------------------------------
 
@@ -1037,7 +1059,7 @@ SQL 执行安全是本项目最高优先级之一。
     在平台业务数据库执行用户输入。
 3.  使用独立 Practice Database、独立数据库角色或隔离执行容器。
 4.  普通练习题首期仅允许只读查询。
-5.  使用 SQL AST 解析/校验和语句白名单；不能只靠字符串黑名单。
+5.  使用 SQL AST 解析/校验和语句白名单；不能只靠字符串黑名单。推荐使用 `libpg-query`（基于 PostgreSQL 官方解析器的 Node.js 绑定）或 `pgsql-parser` 进行 AST 解析，白名单首期仅允许 `SELECT`（含 CTE、子查询、窗口函数），禁止 `INSERT`、`UPDATE`、`DELETE`、`DDL`、`DCL`、`TCL` 及危险函数（如 `pg_read_file`、`pg_ls_dir`、`lo_import`、`lo_export`）。
 6.  设置 statement timeout、最大返回行数、最大响应字节数和并发限制。
 7.  限制可访问的 Schema、表、函数和系统目录。
 8.  练习数据库凭据只存在于服务端安全配置中。
@@ -1082,6 +1104,46 @@ SQL 执行安全是本项目最高优先级之一。
 -   不在普通日志中记录密码、Token 或数据库连接凭据。
 -   提供队列积压、判题错误率和 SQL 超时率的基础监控。
 
+### 10.6 环境策略
+
+-   **开发环境（dev）**：本地 Docker Compose 启动 PostgreSQL + Redis，使用 `.env.development` 配置，数据库实例独立，允许频繁迁移和重置。
+-   **预发环境（staging）**：与生产环境配置一致但使用独立数据库实例和 Redis 实例，用于上线前验收测试。数据为生产脱敏副本或固定测试数据集。
+-   **生产环境（prod）**：数据库实例与 dev/staging 严格隔离，使用独立凭据和网络安全组。环境变量通过密钥管理服务注入，不得写入代码仓库。
+-   三个环境的 PostgreSQL 和 Redis 实例必须物理或逻辑隔离，禁止跨环境共用数据库。
+
+### 10.7 部署目标
+
+-   **前端（Next.js）**：推荐部署在 Vercel 或自托管 Node.js 服务器（Docker 容器）。
+-   **后端（NestJS / Worker）**：推荐 Docker 容器化部署，通过 Docker Compose（开发）或 Kubernetes / 云服务商容器服务（生产）管理。
+-   **数据库（PostgreSQL）**：可使用云托管数据库（如 AWS RDS、Supabase、Neon）或自托管 Docker 容器。生产环境必须配置自动备份和高可用。
+-   **Redis**：可使用云托管 Redis（如 AWS ElastiCache、Upstash）或自托管 Docker 容器。
+-   首期采用全栈 Docker Compose 本地开发，生产部署方案在 Phase 7 确定。
+
+### 10.8 数据保留策略
+
+-   **提交记录与判题结果**：永久保留，用于学习分析和历史追溯。
+-   **用户进度数据**：用户活跃期间永久保留。
+-   **用户注销**：MVP 首期不开放账号自助注销（§5.11 已标注"首期可暂不开放"）。若后续开放，注销后匿名化用户数据（删除邮箱、姓名），保留提交记录用于统计但关联到匿名 ID。
+-   **Playground 查询历史**（若实现）：保留 90 天后自动清理。
+-   **审计日志**：保留至少 1 年。
+-   **系统日志**：保留至少 30 天。
+
+### 10.9 CORS 策略
+
+-   前后端分离部署时，NestJS API 必须配置 CORS。
+-   开发环境端口约定：Next.js 前端 `3000`，NestJS API `3001`。CORS 允许 `http://localhost:3000`。
+-   生产环境：仅允许前端部署域名，不得使用 `*`。
+-   允许的方法：`GET`、`POST`、`PUT`、`PATCH`、`DELETE`、`OPTIONS`。
+-   允许的头部：`Content-Type`、`Authorization`。
+-   凭证模式：`credentials: true`（配合 HttpOnly Cookie 会话方案）。
+
+### 10.10 备份与恢复目标
+
+-   **RPO（恢复点目标）**：生产环境数据库 RPO ≤ 1 小时（即最多丢失 1 小时数据）。
+-   **RTO（恢复时间目标）**：数据库故障后 RTO ≤ 4 小时。
+-   **备份策略**：每日全量备份 + 实时 WAL 归档（或云数据库自动快照）。
+-   **恢复演练**：Phase 7 上线前至少执行一次完整恢复演练，验证备份可恢复。
+
 ------------------------------------------------------------------------
 
 ## 11. 技术架构与代码组织
@@ -1099,7 +1161,7 @@ SQL 执行安全是本项目最高优先级之一。
   ORM              Prisma（仅用于 Platform Database 业务数据）
   数据库           PostgreSQL
   异步任务         Redis + BullMQ
-  测试             Jest、Supertest、Playwright
+  测试             Vitest、Supertest、Playwright
   包管理           pnpm Workspace
   本地环境         Docker Compose
 
@@ -1113,7 +1175,7 @@ sql-mastery/
 │   └── worker/              # SQL Judge Worker
 ├── packages/
 │   ├── shared-types/        # 可安全共享的类型
-│   ├── eslint-config/
+│   ├── oxlint-config/       # oxlint 共享规则配置
 │   └── typescript-config/
 ├── database/
 │   ├── platform/
@@ -1141,6 +1203,176 @@ sql-mastery/
 -   `shared-types` 只放可安全共享的 DTO 类型、枚举或 API
     契约；不得将服务端密钥或内部实现暴露给前端。
 
+### 11.4 后端备选方案：Spring Boot（Java）
+
+若选择 Java Spring Boot 作为后端框架，以下为两种项目组织方案。前端（Next.js）不受影响，仍通过 REST API 与后端通信。
+
+#### 方案 A：独立目录（与 pnpm Monorepo 并列）
+
+Spring Boot 项目独立于 pnpm workspace，放在仓库根目录的 `backend/` 下，与 `apps/`、`packages/` 并列。两者通过 REST API 契约耦合，不共享构建工具链。
+
+``` text
+sql-mastery/
+├── apps/
+│   ├── web/                 # Next.js 前端
+│   └── worker/              # SQL Judge Worker（Node.js，可选）
+├── packages/
+│   ├── shared-types/        # 前端与 Node.js Worker 共享的类型
+│   ├── oxlint-config/
+│   └── typescript-config/
+├── backend/                 # Spring Boot 后端（独立 Gradle 项目）
+│   ├── src/
+│   │   ├── main/
+│   │   │   ├── java/com/sqlmastery/
+│   │   │   │   ├── auth/
+│   │   │   │   ├── problem/
+│   │   │   │   ├── submission/
+│   │   │   │   ├── judge/
+│   │   │   │   ├── progress/
+│   │   │   │   └── admin/
+│   │   │   └── resources/
+│   │   │       ├── application.yml
+│   │   │       ├── application-dev.yml
+│   │   │       └── application-prod.yml
+│   │   └── test/
+│   ├── build.gradle
+│   ├── settings.gradle
+│   └── gradlew
+├── database/
+│   ├── platform/
+│   ├── practice/
+│   ├── migrations/          # Flyway 或 Liquibase 迁移脚本
+│   ├── seeds/
+│   └── test-cases/
+├── docker-compose.yml
+├── pnpm-workspace.yaml
+├── package.json
+└── README.md
+```
+
+**技术栈映射：**
+
+| 层级 | NestJS 方案 | Spring Boot 方案 |
+|---|---|---|
+| 后端框架 | NestJS (TypeScript) | Spring Boot 3.x (Java 21+) |
+| ORM | Prisma | Spring Data JPA / Hibernate |
+| 数据库迁移 | Prisma Migrate | Flyway 或 Liquibase |
+| 认证 | @nestjs/authentication | Spring Security + JWT |
+| 异步任务 | Redis + BullMQ | Redis + Spring Batch 或 Quartz |
+| 测试 | Vitest | JUnit 5 + Mockito + Spring Boot Test |
+| API 文档 | @nestjs/swagger | SpringDoc OpenAPI (Swagger) |
+| 参数校验 | class-validator / Zod | Jakarta Bean Validation (Hibernate Validator) |
+| 构建 | pnpm + Nest CLI | Gradle (或 Maven) |
+
+**优点：**
+- Java 生态成熟，企业级框架稳定。
+- Spring Security 提供完善的认证和授权方案。
+- JPA/Hibernate 对复杂数据库操作支持强。
+- 适合团队有 Java 经验的情况。
+
+**缺点：**
+- 前后端语言不一致，无法共享 TypeScript 类型定义。
+- 构建工具链分裂（pnpm + Gradle），CI/CD 配置复杂。
+- Worker 若用 Node.js 实现，需要维护两套运行时；若用 Java 实现，需额外进程。
+- 内存占用和资源消耗高于 Node.js 方案。
+
+#### 方案 B：Gradle 多模块（纳入 Monorepo）
+
+将 Spring Boot 作为 Gradle 多模块项目，放在 `backend/` 下，但通过 Gradle 的 `settings.gradle` 管理子模块。前端仍使用 pnpm workspace，两者通过根目录的构建脚本协调。
+
+``` text
+sql-mastery/
+├── apps/
+│   ├── web/                 # Next.js 前端
+│   └── worker/              # SQL Judge Worker（Node.js，可选）
+├── packages/
+│   ├── shared-types/
+│   ├── oxlint-config/
+│   └── typescript-config/
+├── backend/                 # Gradle 多模块项目
+│   ├── settings.gradle      # 定义子模块
+│   ├── build.gradle         # 根构建配置
+│   ├── api/                 # REST API 模块
+│   │   ├── src/main/java/
+│   │   ├── src/test/java/
+│   │   └── build.gradle
+│   ├── domain/              # 领域模型与业务逻辑
+│   │   ├── src/main/java/
+│   │   ├── src/test/java/
+│   │   └── build.gradle
+│   ├── infrastructure/      # 数据访问、外部服务集成
+│   │   ├── src/main/java/
+│   │   ├── src/test/java/
+│   │   └── build.gradle
+│   ├── judge/               # 判题引擎模块
+│   │   ├── src/main/java/
+│   │   ├── src/test/java/
+│   │   └── build.gradle
+│   └── common/              # 公共工具类、异常定义
+│       ├── src/main/java/
+│       └── build.gradle
+├── database/
+│   ├── platform/
+│   ├── practice/
+│   ├── migrations/
+│   ├── seeds/
+│   └── test-cases/
+├── docker-compose.yml
+├── pnpm-workspace.yaml
+├── package.json
+└── README.md
+```
+
+**`settings.gradle` 示例：**
+
+```groovy
+rootProject.name = 'sql-mastery-backend'
+
+include 'api'
+include 'domain'
+include 'infrastructure'
+include 'judge'
+include 'common'
+```
+
+**模块依赖关系：**
+
+```
+api ──→ domain ←── infrastructure
+ │                 │
+ └──→ judge ──→ common ←──┘
+```
+
+- `api`：Spring Boot 启动入口，Controller 层，依赖 `domain` 和 `infrastructure`。
+- `domain`：核心业务逻辑、实体、Repository 接口，不依赖框架。
+- `infrastructure`：JPA 实现、Redis 客户端、外部服务调用，依赖 `domain`。
+- `judge`：判题引擎，独立模块，可被 `api` 调用或作为独立 Worker 进程，依赖 `common`。
+- `common`：工具类、异常定义、常量，被其他模块依赖。
+
+**优点：**
+- 模块化清晰，职责分离明确（DDD 风格）。
+- Gradle 多模块便于管理和构建。
+- `judge` 模块可独立部署为 Worker。
+- 适合大型项目或团队规模较大的情况。
+
+**缺点：**
+- Gradle 多模块配置复杂度高于单模块。
+- 与 pnpm workspace 并存，根目录需协调两套构建系统。
+- 前端无法直接共享 Java 类型定义，需通过 OpenAPI 生成 TypeScript 类型。
+- 构建速度可能慢于单模块（首次编译）。
+
+#### 方案选择建议
+
+| 场景 | 推荐方案 |
+|---|---|
+| 团队以 TypeScript/Node.js 为主 | NestJS（主方案） |
+| 团队有 Java 经验，项目规模中等 | 方案 A（独立目录） |
+| 团队有 Java 经验，项目规模大，需要清晰分层 | 方案 B（Gradle 多模块） |
+| 希望前后端类型共享 | NestJS（主方案） |
+| 希望使用 Java 企业级生态 | Spring Boot（方案 A 或 B） |
+
+**注意：** 无论选择哪种后端方案，前端（Next.js）、数据库（PostgreSQL）、判题隔离策略（Practice Database + Sandbox）均保持不变。API 契约（§9）是前后端的唯一耦合点，后端框架切换不影响前端实现。
+
 ------------------------------------------------------------------------
 
 ## 12. 数据分析指标定义
@@ -1164,8 +1396,8 @@ sql-mastery/
 
   最近练习                            按提交创建时间倒序的用户提交记录
 
-  学习活跃日                          当天至少有一次有效 Run 或 Submit
-                                      的日期（首期可仅按 Submit 计算，需固定口径）
+  学习活跃日                          当天至少有一次有效 Submit
+                                      的日期（MVP 仅按 Submit 计算，不含 Run）
 
   连续学习天数                        按明确时区连续出现学习活跃日的天数
   --------------------------------------------------------------------------------
@@ -1211,9 +1443,9 @@ sql-mastery/
 
 ### Phase 0：工程基础
 
-交付： - pnpm Workspace Monorepo。 - Next.js、NestJS、PostgreSQL
-本地环境。 - Prisma Platform Database 初始化。 -
-ESLint、Prettier、TypeScript 配置。 - 基础 CI 和环境变量模板。
+交付： - pnpm Workspace Monorepo（需补齐 `apps/worker/`、`packages/shared-types/`、`packages/oxlint-config/`、`packages/typescript-config/` 等目录）。 - Next.js、NestJS、PostgreSQL
+本地环境。 - Prisma Platform Database 初始化（Prisma 集成可延后至前端基础页面完成后，在需要时再做）。 -
+oxlint、Prettier、TypeScript 配置。 - 基础 CI 和环境变量模板。
 
 验收： - \[ \] 前后端可以独立启动。 - \[ \] 根目录脚本可按 workspace
 filter 启动应用。 - \[ \] 数据库迁移可执行。 - \[ \] Git 版本控制位于
@@ -1289,9 +1521,10 @@ SQL 执行资源限制生效。 - \[ \] 核心流程通过生产环境验收。
   P0       Submit 与自动判题          必须
   P0       提交历史                   必须
   P0       基础 Dashboard             必须
-  P0       管理员题目与测试用例管理   至少具备内部维护能力
+  P0       管理员题目与测试用例管理   必须提供 Admin UI（题目管理、测试用例配置、数据集管理、判题监控）
   P1       课程中心                   后续迭代
   P1       进度趋势与知识点分析       后续迭代
+  P1       SQL Playground             后续迭代
   P1       Playground 查询历史        后续迭代
   P1       挑战中心                   后续迭代
   P2       连续学习、徽章和排行榜     可选
@@ -1332,7 +1565,7 @@ Sandbox；平台数据库与练习数据库严格分离；执行服务使用最�
 **风险：** 一次性完成 100
 道题、课程、挑战、判题和完整分析可能导致项目无法按期交付。\
 **决策：**
-先完成端到端闭环，先开放基础题和少量中级题，再逐批扩充高级题。
+先完成端到端闭环，首期开放全部基础题（20 道）和中级题（30 道），再逐批扩充高级题。
 
 ------------------------------------------------------------------------
 
