@@ -1,6 +1,6 @@
 # SQL Mastery --- 产品需求文档（PRD）
 
-> 文档版本：1.1\
+> 文档版本：1.2\
 > 文档状态：开发基线\
 > 产品类型：PostgreSQL 在线学习与 SQL 实战练习平台\
 > 目标读者：产品、前端、后端、测试及项目维护人员\
@@ -8,6 +8,10 @@
 > TypeScript、NestJS、Prisma、PostgreSQL、pnpm Workspace、Redis +
 > BullMQ（异步判题阶段引入）
 > 数据库设计权威文档：`DATABASE_DESIGN.md`
+
+> v1.2 修订（2026-12-13，配合 DATABASE_DESIGN v1.1 交叉审查）：§8.2
+> 核心平台表补充 `sessions`、`submission_test_results` 与挑战相关四表；§9
+> 明确路径参数约定（公开内容资源用 `:slug`、私有/管理资源用 `:id`）并统一相关端点。
 
 ------------------------------------------------------------------------
 
@@ -911,6 +915,7 @@ SQL 共享同一数据库角色和执行策略。
   --------------------------- -----------------------------
   `users`                     用户账号
   `roles` / `user_roles`      角色与授权
+  `sessions`                  会话与 Refresh Token 轮换
   `problems`                  题目
   `categories`                题目分类
   `problem_categories`        题目分类关联
@@ -920,10 +925,13 @@ SQL 共享同一数据库角色和执行策略。
   `problem_test_cases`        判题用例元数据（表名以 DATABASE_DESIGN.md 为准）
   `submissions`               用户提交
   `submission_results`        判题结果摘要
+  `submission_test_results`   逐用例判题结果
   `user_problem_progress`     用户题目进度
   `courses`                   课程
   `lessons`                   课程章节
   `user_lesson_progress`      课程学习进度
+  `challenges` / `challenge_tasks`           挑战与其子题
+  `user_challenges` / `user_challenge_tasks` 挑战完成进度
   `user_playground_queries`   Playground 查询历史（可选）
   `audit_logs`                管理审计
 
@@ -955,6 +963,10 @@ SQL 共享同一数据库角色和执行策略。
 
 统一前缀建议：`/api/v1`。
 
+路径参数约定：公开内容资源（problems、courses、challenges、datasets）一律用
+`:slug` 定位（对外稳定、可读）；用户私有资源（如 submissions）与管理端资源用
+`:id`（UUID）定位。
+
 ### 9.1 Auth
 
   Method   Endpoint           用途
@@ -971,8 +983,8 @@ SQL 共享同一数据库角色和执行策略。
   -------- -------------------------- ----------------------
   GET      `/problems`                题目列表、搜索和筛选
   GET      `/problems/:slug`          题目详情
-  GET      `/problems/:id/schema`     题目数据集 Schema
-  GET      `/problems/:id/progress`   当前用户该题进度
+  GET      `/problems/:slug/schema`     题目数据集 Schema
+  GET      `/problems/:slug/progress`   当前用户该题进度
 
 ### 9.3 SQL Execution
 
@@ -980,7 +992,7 @@ SQL 共享同一数据库角色和执行策略。
   -------- ---------------------------- ---------------------
   POST     `/sql/execute`               执行只读 SQL（Run），请求体须带 `problemId` 或 `datasetId` 区分执行上下文
   GET      `/sql/datasets`              获取可用数据集
-  GET      `/sql/datasets/:id/schema`   获取数据集 Schema
+  GET      `/sql/datasets/:slug/schema`   获取数据集 Schema
 
 `/sql/execute` 请求体参数说明： - `sql`（必填）：用户输入的 SQL 语句。 -
 `problemId`（可选）：题目 ID，表示在题目绑定的数据集上执行，适用于题目详情页的 Run
@@ -994,7 +1006,7 @@ SQL 共享同一数据库角色和执行策略。
   -------- ----------------------------- --------------------------
   POST     `/submissions`                提交答案并创建判题任务
   GET      `/submissions/:id`            查询判题状态和结果
-  GET      `/problems/:id/submissions`   查询当前用户该题提交历史
+  GET      `/problems/:slug/submissions`   查询当前用户该题提交历史
 
 ### 9.5 Progress
 
@@ -1014,8 +1026,8 @@ SQL 共享同一数据库角色和执行策略。
   POST     `/lessons/:id/complete`      标记章节完成
   GET      `/challenges`                挑战列表
   GET      `/challenges/:slug`          挑战详情
-  POST     `/challenges/:id/start`      开始挑战
-  GET      `/challenges/:id/progress`   挑战进度
+  POST     `/challenges/:slug/start`      开始挑战
+  GET      `/challenges/:slug/progress`   挑战进度
 
 ### 9.7 Admin
 

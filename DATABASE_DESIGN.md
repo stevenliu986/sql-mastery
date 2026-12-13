@@ -1,14 +1,24 @@
 # DATABASE_DESIGN.md — SQL Mastery 数据库设计文档
 
-> 文档版本：1.0
-> 依据：《SQL Mastery 产品需求文档（PRD）v1.0》
+> 文档版本：1.1
+> 依据：《SQL Mastery 产品需求文档（PRD）v1.1》
 > 目标数据库：PostgreSQL 16+（Platform Database 与 Practice Database 物理/逻辑隔离）
 > ORM：Prisma（仅限 Platform Database）
 > 目标读者：后端、判题 Worker、DBA、测试与项目维护人员
 
 ---
 
-> **本版说明（2026-11-29 三方案合并稿）**：以 qianwen 基线为主体，第 2 章 Prisma Schema 替换为 kimi 完整版（26 model / 12 enum / 逐用例判题结果表），第 5 章并入 gemini 的三张分模块 ER 小图（5.5-5.7，实体名已对齐），第 7 章替换为 kimi 的约束与关系说明并保留基线的隐藏用例防线与数据保留策略（7.4/7.5）。qianwen 原第 2 章全文存档于附录 A，原第 7 章被替换部分可在基线文件 DATABASE_DESIGN-qianwen.md 中查阅。
+> **本版说明（2026-11-29 三方案合并稿）**：以 qianwen 基线为主体，第 2 章 Prisma Schema 替换为 kimi 完整版（26 model / 11 enum / 逐用例判题结果表），第 5 章并入 gemini 的三张分模块 ER 小图（5.5-5.7，实体名已对齐），第 7 章替换为 kimi 的约束与关系说明并保留基线的隐藏用例防线与数据保留策略（7.4/7.5）。qianwen 原第 2 章全文存档于附录 A，原第 7 章被替换部分可在基线文件 DATABASE_DESIGN-qianwen.md 中查阅。
+
+> **v1.1 修订说明（2026-12-13，按 PRD v1.1 交叉审查修复）**：
+> ① `problems` 新增 `dataset_id`（PRD 6.2 必备字段），§6.4 触发器随之修正；
+> ② `dataset_versions.practice_schema_name` 取消 UNIQUE——多个逻辑数据集可共享同一物理 schema（§4.6 中 3 个数据集均指向 `ecom`），数据集=物理 schema 的逻辑表子集；
+> ③ `challenge_tasks` DDL 补充 `id UUID` 主键，与 Prisma 对齐，`user_challenge_tasks.task_id` 改为引用代理键；
+> ④ 新增第 12 个枚举 `dataset_health` 及 `dataset_versions` 健康检查字段（health_status / last_checked_at / table_manifest），兑现 §8 验收项与 PRD「数据集健康检查」要求；
+> ⑤ `business_context` 改为 NOT NULL（PRD 6.2 必备字段）；`datasets` 新增 `is_public`（PRD 5.7 社区数据集）；
+> ⑥ §4.6 题号段重新划分，与 PRD 6.1 难度带（基础 1–20 / 中级 21–50 / 高级 51–100）对齐；
+> ⑦ Practice 库补齐外键与类型（inventory_logs / inventory_reservations / product_types / employees.department_id）；
+> ⑧ 修复 §3.6 未闭合代码块、§5.5.2 ERD 基数、§7.1/§7.2 约束清单等文档缺陷，并补充若干索引与 CHECK 约束。
 
 ## 1. 总体架构与设计原则
 
@@ -51,11 +61,11 @@
 |---|---|---|
 | 2.1–2.4 用户角色权限 | 用户、RBAC、会话 | `users` `roles` `user_roles` `sessions` |
 | 5.5–5.6 题库 | 题目、分类、知识点、数据集版本 | `problems` `categories` `tags` `problem_categories` `problem_tags` `datasets` `dataset_versions` |
-| 5.6/7.x 判题 | 提交、用例、结果 | `submissions` `test_cases` `test_case_results` |
+| 5.6/7.x 判题 | 提交、用例、结果 | `submissions` `problem_test_cases` `submission_results` `submission_test_results` |
 | 5.4/5.10 进度 | 题目进度 | `user_problem_progress` |
 | 5.8 课程 | 课程、章节、学习进度 | `courses` `lessons` `user_lesson_progress` |
-| 5.9 挑战 | 挑战与进度 | `challenges` `challenge_problems` `user_challenge_progress` |
-| 5.7 Playground | 查询历史（可选，P1） | `playground_queries` |
+| 5.9 挑战 | 挑战与进度 | `challenges` `challenge_tasks` `user_challenges` `user_challenge_tasks` |
+| 5.7 Playground | 查询历史（可选，P1） | `user_playground_queries` |
 | 5.12/E 审计 | 管理审计 | `audit_logs` |
 | 8.3 业务数据 | 电商/支付/库存/SaaS/保险 | Practice 库 `ecom` `saas` `insurance` `hr` 模式 |
 | 12 指标 | Dashboard/Progress 统计 | 由 `submissions` + `user_problem_progress` 聚合（物化视图可选） |
@@ -64,11 +74,11 @@
 
 ## 2. Platform Database — Prisma Schema
 
-> 本章 Schema 取自 kimi 方案（26 个 model、11 个枚举，含逐用例判题结果表 `submission_test_results`、提交幂等键、`citext` 邮箱唯一、Refresh Token 轮换会话等最细建模），替代 qianwen 基线的原第 2 章；原第 2 章内容已完整存档于附录 A。术语统一：本章 `sessions` 模型（Refresh Token 轮换会话）对应第 3 章 DDL 与第 5 章图中的物理表 `sessions`。
-> 文件位置建议：`apps/api/prisma/schema.prisma`。Prisma 仅访问 Platform Database。
+> 本章 Schema 取自 kimi 方案（26 个 model、12 个枚举（含 v1.1 新增 `DatasetHealth`），含逐用例判题结果表 `submission_test_results`、提交幂等键、`citext` 邮箱唯一、Refresh Token 轮换会话等最细建模），替代 qianwen 基线的原第 2 章；原第 2 章内容已完整存档于附录 A。术语统一：本章 `sessions` 模型（Refresh Token 轮换会话）对应第 3 章 DDL 与第 5 章图中的物理表 `sessions`。
+> 文件位置：`database/platform/prisma/schema.prisma`（与 PRD 11.2 Monorepo 目录一致）。Prisma 仅访问 Platform Database。
 
 ```prisma
-// apps/api/prisma/schema.prisma
+// database/platform/prisma/schema.prisma
 // SQL Mastery — Platform Database Schema
 // 注意：本 Schema 绝不用于 Practice Database；用户 SQL 不经过 Prisma。
 
@@ -117,6 +127,13 @@ enum DatasetVersionStatus {
   DRAFT
   READY
   DEPRECATED
+}
+
+enum DatasetHealth {   // v1.1 新增：数据集健康检查（PRD「数据集健康检查」/ §8 验收项）
+  HEALTHY
+  DEGRADED
+  BROKEN
+  UNKNOWN
 }
 
 enum TestCaseVisibility {
@@ -294,10 +311,12 @@ model Dataset {
   name         String
   description  String?
   scenarioType ScenarioType   @map("scenario_type")
+  isPublic     Boolean        @default(true) @map("is_public")   // v1.1：社区/公共数据集可见性（PRD 5.7）
   createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt    DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   versions DatasetVersion[]
+  problems Problem[]          // v1.1：problems.dataset_id 反向关联
 
   @@map("datasets")
 }
@@ -307,9 +326,14 @@ model DatasetVersion {
   datasetId         String                 @map("dataset_id") @db.Uuid
   version           Int
   seedScriptVersion String                 @map("seed_script_version")
-  practiceSchema    String                 @unique @map("practice_schema_name")
+  // v1.1：取消 UNIQUE —— 多个逻辑数据集可共享同一物理 schema（§4.6：ecom-core / ecom-analytics / inventory-ops 均指向 ecom）。
+  // 数据集 = 物理 schema 的逻辑表子集，由 seed 脚本与 table_manifest 界定。
+  practiceSchema    String                 @map("practice_schema_name")
   checksum          String
   status            DatasetVersionStatus   @default(DRAFT)
+  healthStatus      DatasetHealth          @default(UNKNOWN) @map("health_status")       // v1.1：健康检查
+  lastCheckedAt     DateTime?              @map("last_checked_at") @db.Timestamptz(6)    // v1.1
+  tableManifest     Json?                  @map("table_manifest")                         // v1.1：表清单快照，支撑 Schema Explorer
   notes             String?
   createdAt         DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -332,12 +356,13 @@ model Problem {
   title              String        @db.VarChar(200)
   difficulty         Difficulty
   description        String
-  businessContext    String?       @map("business_context")
+  businessContext    String        @map("business_context")   // v1.1：PRD 6.2 必备字段，NOT NULL
   requirements       Json
   expectedColumns    Json          @map("expected_columns")
   hints              Json?
   explanation        String?
   starterSql         String?       @map("starter_sql")
+  datasetId          String        @map("dataset_id") @db.Uuid            // v1.1：PRD 6.2 必备字段（所属数据集）
   datasetVersionId   String        @map("dataset_version_id") @db.Uuid
   timeLimitMs        Int           @default(5000) @map("time_limit_ms")
   rowLimit           Int           @default(1000) @map("row_limit")
@@ -356,6 +381,7 @@ model Problem {
   createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
 
+  dataset        Dataset        @relation(fields: [datasetId], references: [id], onDelete: Restrict)
   datasetVersion DatasetVersion @relation(fields: [datasetVersionId], references: [id], onDelete: Restrict)
   createdBy      User?          @relation("ProblemCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   updatedBy      User?          @relation("ProblemUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
@@ -370,6 +396,8 @@ model Problem {
 
   @@index([status, difficulty])
   @@index([status, problemNumber])
+  @@index([datasetId])            // v1.1
+  @@index([updatedAt])            // v1.1：PRD 5.5「最近更新」排序
   @@map("problems")
 }
 
@@ -382,7 +410,7 @@ model ProblemTestCase {
   setupSql      String?            @map("setup_sql")
   expectedQuery String             @map("expected_query")
   compareMode   CompareMode        @default(UNORDERED_ROWS) @map("compare_mode")
-  isSample      Boolean            @default(false) @map("is_sample")
+  isSample      Boolean            @default(false) @map("is_sample")   // 约束：示例用例必须 PUBLIC（DDL 层 ck_ptc_sample_public）
   timeoutMs     Int                @default(5000) @map("timeout_ms")
   active        Boolean            @default(true)
   createdAt     DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -583,7 +611,7 @@ model ChallengeTask {
 model UserChallenge {
   userId      String    @map("user_id") @db.Uuid
   challengeId String    @map("challenge_id") @db.Uuid
-  status      String    @default("IN_PROGRESS")
+  status      String    @default("IN_PROGRESS")   // 值域 IN_PROGRESS / COMPLETED，DB 层 ck_user_challenges_status 兜底
   startedAt   DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
   completedAt DateTime? @map("completed_at") @db.Timestamptz(6)
 
@@ -649,7 +677,8 @@ model AuditLog {
 }
 ```
 
-> 需要手写补充的迁移（Prisma 尚不覆盖的部分，见第 8 节关键设计决策 D-4）：
+> 需要手写补充的迁移（Prisma 尚不覆盖的部分，见第 8 节关键设计决策 D-4）。
+> 完整约束清单以 §3 DDL 为准（DDL 中的 `ck_*` / `uq_*` 约束 Prisma Schema 均无法表达），以下为需在 Prisma migrate 之外手动执行的关键项：
 >
 > ```sql
 > -- CHECK 约束（应用层为主，DB 兜底）
@@ -666,6 +695,13 @@ model AuditLog {
 > -- 发布前置兜底
 > ALTER TABLE problems ADD CONSTRAINT problems_published_at_check
 >   CHECK (status <> 'PUBLISHED' OR published_at IS NOT NULL);
+> -- v1.1 新增
+> ALTER TABLE user_challenges ADD CONSTRAINT ck_user_challenges_status
+>   CHECK (status IN ('IN_PROGRESS', 'COMPLETED'));
+> ALTER TABLE problem_test_cases ADD CONSTRAINT ck_ptc_sample_public
+>   CHECK (NOT is_sample OR visibility = 'PUBLIC');
+> -- 扩展：Prisma migrate 不会自动创建 citext/pgcrypto 扩展与自定义枚举类型，
+> -- 首次迁移前需手动执行 §3.0 的 CREATE EXTENSION / CREATE TYPE 语句。
 > ```
 
 ---
@@ -673,13 +709,15 @@ model AuditLog {
 ## 3. Platform Database — PostgreSQL 表结构（DDL）
 
 > 本章是第 2 章 Prisma Schema 的忠实 SQL 等价物，作为 DBA 审阅基准与手写迁移的参照。实际迁移由 Prisma 管理；以下 DDL 省略 `IF NOT EXISTS` 以便审阅。枚举类型名与 Prisma enum 一一对应。
+>
+> **执行顺序说明**：本章按「用户 → 题库 → 数据集 → 提交 → 挑战 → 审计」分节呈现，但存在前向引用（如 §3.2 的 `problem_categories` 引用 §3.4 才创建的 `problems`）。手工执行时应按依赖拓扑排序（建议顺序：users/roles/sessions → categories/tags/datasets/dataset_versions → problems/problem_test_cases → problem_categories/problem_tags → submissions/submission_test_results → progress/courses/lessons → challenges → playground/audit），或交由 Prisma migrate 自动处理依赖顺序。
 
 ### 3.0 扩展与枚举类型
 
 ```sql
--- 必需扩展
+-- 必需扩展（注意：Prisma migrate 不会自动创建扩展，需在首次迁移前手动执行）
 CREATE EXTENSION IF NOT EXISTS "citext";       -- 邮箱大小写不敏感唯一（PRD 5.2）
-CREATE EXTENSION IF NOT EXISTS "pgcrypto";     -- gen_random_uuid()
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";     -- gen_random_uuid()；PG13+ 已内置该函数，此扩展为兼容性与显式依赖保留
 
 -- 枚举类型（与 §2 Prisma enum 一一对应）
 CREATE TYPE user_status             AS ENUM ('ACTIVE','DISABLED');
@@ -688,6 +726,7 @@ CREATE TYPE difficulty              AS ENUM ('BASIC','INTERMEDIATE','ADVANCED');
 CREATE TYPE content_status          AS ENUM ('DRAFT','PUBLISHED','ARCHIVED');
 CREATE TYPE scenario_type           AS ENUM ('ECOMMERCE','PAYMENT','INVENTORY','SAAS','INSURANCE');
 CREATE TYPE dataset_version_status  AS ENUM ('DRAFT','READY','DEPRECATED');
+CREATE TYPE dataset_health          AS ENUM ('HEALTHY','DEGRADED','BROKEN','UNKNOWN');   -- v1.1 新增
 CREATE TYPE test_case_visibility    AS ENUM ('PUBLIC','HIDDEN');
 CREATE TYPE compare_mode            AS ENUM ('UNORDERED_ROWS','ORDERED_ROWS','TOLERANCE');
 CREATE TYPE submission_status       AS ENUM ('QUEUED','RUNNING','ACCEPTED','WRONG_ANSWER','RUNTIME_ERROR','SYSTEM_ERROR','CANCELLED');
@@ -746,6 +785,7 @@ CREATE TABLE sessions (
 );
 CREATE INDEX idx_sessions_user_revoked ON sessions (user_id, revoked_at);
 CREATE INDEX idx_sessions_family ON sessions (family_id);
+CREATE INDEX idx_sessions_expires ON sessions (expires_at);   -- v1.1：过期会话清理（§7.5 保留策略）
 ```
 
 ### 3.2 题库域
@@ -773,6 +813,7 @@ CREATE TABLE tags (
   updated_at  TIMESTAMPTZ(6) NOT NULL DEFAULT now()
 );
 
+-- 注意：以下两张关联表前向引用 §3.4 的 problems，手工执行时需按 §3 开头说明的依赖顺序（先 problems 后本表）
 CREATE TABLE problem_categories (
   problem_id  UUID        NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
   category_id UUID        NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
@@ -799,6 +840,7 @@ CREATE TABLE datasets (
   name          TEXT          NOT NULL,
   description   TEXT,
   scenario_type scenario_type NOT NULL,
+  is_public     BOOLEAN       NOT NULL DEFAULT TRUE,            -- v1.1：社区/公共数据集可见性（PRD 5.7）
   created_at    TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
   updated_at    TIMESTAMPTZ(6) NOT NULL DEFAULT now()
 );
@@ -808,14 +850,21 @@ CREATE TABLE dataset_versions (
   dataset_id          UUID                 NOT NULL REFERENCES datasets(id) ON DELETE RESTRICT,
   version             INT                  NOT NULL,
   seed_script_version TEXT                 NOT NULL,
-  practice_schema_name TEXT                NOT NULL UNIQUE,      -- Practice 库 schema 名（标识符规则，见 §5.4）
+  -- v1.1：取消 UNIQUE —— 多个逻辑数据集可共享同一物理 schema（§4.6）。
+  -- 数据集 = 物理 schema 的逻辑表子集，由 seed 脚本与 table_manifest 界定；
+  -- schema 名仅需符合标识符规则（小写字母/数字/下划线，≤63 字符）。
+  practice_schema_name TEXT                NOT NULL,
   checksum            TEXT                 NOT NULL,
   status              dataset_version_status NOT NULL DEFAULT 'DRAFT',
+  health_status       dataset_health       NOT NULL DEFAULT 'UNKNOWN',   -- v1.1：健康检查（PRD 数据集健康检查）
+  last_checked_at     TIMESTAMPTZ(6),                                    -- v1.1
+  table_manifest      JSONB,                                              -- v1.1：表清单快照（Schema Explorer / 健康检查基线）
   notes               TEXT,
   created_at          TIMESTAMPTZ(6)       NOT NULL DEFAULT now(),
   updated_at          TIMESTAMPTZ(6)       NOT NULL DEFAULT now(),
   CONSTRAINT uq_dataset_versions UNIQUE (dataset_id, version),
-  CONSTRAINT ck_dsv_version CHECK (version > 0)
+  CONSTRAINT ck_dsv_version CHECK (version > 0),
+  CONSTRAINT ck_dsv_manifest CHECK (table_manifest IS NULL OR jsonb_typeof(table_manifest) = 'array')
 );
 ```
 
@@ -829,12 +878,13 @@ CREATE TABLE problems (
   title                 VARCHAR(200) NOT NULL,
   difficulty            difficulty  NOT NULL,
   description           TEXT        NOT NULL,
-  business_context      TEXT,
+  business_context      TEXT        NOT NULL,                 -- v1.1：PRD 6.2 必备字段
   requirements          JSONB       NOT NULL,
   expected_columns      JSONB       NOT NULL,
   hints                 JSONB,
   explanation           TEXT,
   starter_sql           TEXT,
+  dataset_id            UUID        NOT NULL REFERENCES datasets(id) ON DELETE RESTRICT,   -- v1.1：PRD 6.2 必备字段
   dataset_version_id    UUID        NOT NULL REFERENCES dataset_versions(id) ON DELETE RESTRICT,
   time_limit_ms         INT         NOT NULL DEFAULT 5000,
   row_limit             INT         NOT NULL DEFAULT 1000,
@@ -860,6 +910,8 @@ CREATE TABLE problems (
 );
 CREATE INDEX idx_problems_status_difficulty ON problems (status, difficulty);
 CREATE INDEX idx_problems_status_number     ON problems (status, problem_number);
+CREATE INDEX idx_problems_dataset           ON problems (dataset_id);            -- v1.1
+CREATE INDEX idx_problems_updated           ON problems (updated_at DESC);       -- v1.1：PRD 5.5「最近更新」排序
 
 CREATE TABLE problem_test_cases (
   id             UUID                 PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -875,7 +927,8 @@ CREATE TABLE problem_test_cases (
   active         BOOLEAN              NOT NULL DEFAULT TRUE,
   created_at     TIMESTAMPTZ(6)       NOT NULL DEFAULT now(),
   updated_at     TIMESTAMPTZ(6)       NOT NULL DEFAULT now(),
-  CONSTRAINT ck_ptc_timeout CHECK (timeout_ms > 0)
+  CONSTRAINT ck_ptc_timeout CHECK (timeout_ms > 0),
+  CONSTRAINT ck_ptc_sample_public CHECK (NOT is_sample OR visibility = 'PUBLIC')   -- v1.1：示例用例必须公开
 );
 CREATE INDEX idx_ptc_problem_sort     ON problem_test_cases (problem_id, sort_order);
 CREATE INDEX idx_ptc_problem_visibility ON problem_test_cases (problem_id, visibility);
@@ -951,6 +1004,7 @@ CREATE TABLE user_problem_progress (
   PRIMARY KEY (user_id, problem_id),
   CONSTRAINT ck_upp_accepted CHECK (status <> 'ACCEPTED' OR first_accepted_at IS NOT NULL)
 );
+CREATE INDEX idx_upp_user_status ON user_problem_progress (user_id, status);   -- v1.1：Dashboard 进度统计
 
 CREATE TABLE courses (
   id                UUID           PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1010,11 +1064,12 @@ CREATE TABLE challenges (
 CREATE INDEX idx_challenges_status_difficulty ON challenges (status, difficulty);
 
 CREATE TABLE challenge_tasks (
+  id           UUID   PRIMARY KEY DEFAULT gen_random_uuid(),      -- v1.1：与 Prisma 对齐，补充代理键
   challenge_id UUID   NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
   problem_id   UUID   NOT NULL REFERENCES problems(id) ON DELETE RESTRICT,
   sort_order   INT    NOT NULL,
   required     BOOLEAN NOT NULL DEFAULT TRUE,
-  CONSTRAINT uq_challenge_tasks UNIQUE (challenge_id, problem_id)
+  CONSTRAINT uq_challenge_tasks UNIQUE (challenge_id, problem_id) -- 业务规则：同一挑战内题目不重复
 );
 CREATE INDEX idx_challenge_tasks_sort ON challenge_tasks (challenge_id, sort_order);
 
@@ -1025,12 +1080,13 @@ CREATE TABLE user_challenges (
   started_at   TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
   completed_at TIMESTAMPTZ(6),
   PRIMARY KEY (user_id, challenge_id),
+  CONSTRAINT ck_user_challenges_status CHECK (status IN ('IN_PROGRESS', 'COMPLETED')),   -- v1.1：值域兜底
   CONSTRAINT ck_user_challenges_done CHECK (status <> 'COMPLETED' OR completed_at IS NOT NULL)
 );
 
 CREATE TABLE user_challenge_tasks (
   user_id     UUID           NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  task_id     UUID           NOT NULL REFERENCES challenge_tasks(challenge_id, problem_id) ON DELETE CASCADE,
+  task_id     UUID           NOT NULL REFERENCES challenge_tasks(id) ON DELETE CASCADE,   -- v1.1：引用代理键（与 Prisma 对齐）
   completed_at TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, task_id)
 );
@@ -1063,6 +1119,7 @@ CREATE TABLE audit_logs (
 );
 CREATE INDEX idx_audit_logs_actor_created ON audit_logs (actor_id, created_at DESC);
 CREATE INDEX idx_audit_logs_resource      ON audit_logs (resource_type, resource_id);
+```
 
 ---
 
@@ -1070,7 +1127,7 @@ CREATE INDEX idx_audit_logs_resource      ON audit_logs (resource_type, resource
 
 > Practice 库按业务域分 schema：`ecom`（电商/支付/库存/会员）、`saas`（组织/订阅/账单）、`insurance`（保单/理赔）、`hr`（部门/员工）。
 > 特点：**面向 SQL 教学的"宽事实 + 清晰命名"建模**，不过度第三范式化压缩（初学者可读），但保持合理外键与约束。
-> 每个 schema 对应一个 `datasets.practice_schema`，由 `dataset_versions` 固定版本。
+> 物理 schema 与逻辑数据集的对应关系：`dataset_versions.practice_schema_name` 指向物理 schema；**多个逻辑数据集可共享同一物理 schema**（数据集是 schema 的逻辑表子集，由 seed 脚本与 `table_manifest` 界定，见 §3.3 / §4.6）。版本由 `dataset_versions` 固定。
 > **沙箱账号 `sandbox_ro` 对这些表只有 SELECT 权限**；DDL/DML 由初始化脚本经管理账号执行。
 
 ### 4.1 电商域 `ecom`（核心 20 题 + 中级题主战场）
@@ -1150,8 +1207,8 @@ CREATE TABLE inventory (
 -- 库存流水：append-only，教学“滚动库存/出入库聚合”经典素材
 CREATE TABLE inventory_logs (
   log_id      BIGSERIAL PRIMARY KEY,
-  warehouse_id BIGINT NOT NULL,
-  product_id  BIGINT NOT NULL,
+  warehouse_id BIGINT NOT NULL REFERENCES warehouses(warehouse_id),   -- v1.1：补齐外键
+  product_id  BIGINT NOT NULL REFERENCES products(product_id),        -- v1.1：补齐外键
   change_type VARCHAR(20) NOT NULL CHECK (change_type IN ('IN','OUT','ADJUST','RESERVE','RELEASE','TRANSFER_IN','TRANSFER_OUT')),
   quantity_delta INT NOT NULL,              -- 正入负出
   reference   VARCHAR(80),                  -- 关联单号（orders/shipments）
@@ -1294,6 +1351,9 @@ CREATE TABLE product_types (
   type_name VARCHAR(80) NOT NULL UNIQUE,
   attrs     JSONB NOT NULL DEFAULT '{}'      -- 类型差异化属性
 );
+-- v1.1：接通 products，消除孤儿表（此前 product_types 无任何引用）
+ALTER TABLE products ADD COLUMN product_type_id BIGINT REFERENCES product_types(type_id);
+CREATE INDEX idx_products_type ON products (product_type_id);
 
 -- 支付尝试：首次成功率/重试链分析
 CREATE TABLE payment_attempts (
@@ -1327,8 +1387,8 @@ CREATE TABLE shipment_events (
 -- 库存预占与调拨：事务/并发高级题（is_transactional=true 题目使用独立一次性库执行）
 CREATE TABLE inventory_reservations (
   reservation_id BIGSERIAL PRIMARY KEY,
-  warehouse_id   BIGINT NOT NULL,
-  product_id     BIGINT NOT NULL,
+  warehouse_id   BIGINT NOT NULL REFERENCES warehouses(warehouse_id),   -- v1.1：补齐外键
+  product_id     BIGINT NOT NULL REFERENCES products(product_id),        -- v1.1：补齐外键
   quantity       INT NOT NULL CHECK (quantity > 0),
   hold_token     UUID NOT NULL UNIQUE,       -- 幂等预占令牌
   expires_at     TIMESTAMPTZ NOT NULL,       -- 超时自动释放
@@ -1364,7 +1424,7 @@ CREATE TABLE departments (
 CREATE TABLE employees (
   employee_id   BIGSERIAL PRIMARY KEY,
   full_name     VARCHAR(150) NOT NULL,
-  department_id INT REFERENCES departments(department_id),
+  department_id BIGINT REFERENCES departments(department_id),   -- v1.1：INT → BIGINT，与 BIGSERIAL 主键类型一致
   manager_id    BIGINT REFERENCES employees(employee_id),  -- 自引用：层级/递归 CTE 经典题
   job_title     VARCHAR(100),
   hire_date     DATE NOT NULL,
@@ -1510,14 +1570,18 @@ CREATE INDEX idx_claim_status ON insurance_claims (status, filed_date); -- Loss 
 
 ### 4.6 Practice 库 Schema 与数据集映射
 
-| datasets.slug | practice_schema | 覆盖表 | 建议题号段 |
+题号段与 PRD 6.1 难度带对齐：基础 1–20 / 中级 21–50 / 高级 51–100。
+
+| datasets.slug | practice_schema_name | 覆盖表 | 建议题号段 |
 |---|---|---|---|
 | `ecom-core` | `ecom` | users, addresses, categories, products, orders, order_items, payments, coupons… | 1–20（基础题） |
 | `org-hr` | `hr` | departments, employees | 21–35（递归 CTE/窗口） |
-| `ecom-analytics` | `ecom` | 上表 + user_events, payment_attempts, order_status_history, reviews, memberships | 36–55（中级分析题） |
-| `inventory-ops` | `ecom` | warehouses, inventory, inventory_logs, inventory_reservations, inventory_transfers | 56–70（含事务题） |
-| `saas-subscription` | `saas` | organizations, plans, subscriptions, subscription_events, invoices, organization_users | 71–85 |
-| `insurance-claims` | `insurance` | insurance_policies, policy_renewals, insurance_claims | 86–100 |
+| `ecom-analytics` | `ecom` | 上表 + user_events, payment_attempts, order_status_history, reviews, memberships | 36–50（中级分析题） |
+| `inventory-ops` | `ecom` | warehouses, inventory, inventory_logs, inventory_reservations, inventory_transfers | 51–65（高级，含事务题） |
+| `saas-subscription` | `saas` | organizations, plans, subscriptions, subscription_events, invoices, organization_users | 66–80（高级） |
+| `insurance-claims` | `insurance` | insurance_policies, policy_renewals, insurance_claims | 81–100（高级） |
+
+> **共享 schema 说明**：`ecom-core` / `ecom-analytics` / `inventory-ops` 三个数据集共用物理 schema `ecom`（合计 100 题中 70 题落在 `ecom`）。数据集是 schema 的**逻辑表子集**：seed 脚本按数据集分别装载，`dataset_versions.table_manifest` 记录各数据集可见的表清单，判题沙箱据此路由。因此 `practice_schema_name` 不唯一（v1.1 已取消 UNIQUE）。
 
 ---
 
@@ -1544,6 +1608,7 @@ erDiagram
     problems ||--o{ problem_tags : ""
 
     datasets ||--o{ dataset_versions : "versioned"
+    datasets ||--o{ problems : "belongs"
     dataset_versions ||--o{ problems : "pinned"
     dataset_versions ||--o{ submissions : "executed-on"
 
@@ -1601,8 +1666,11 @@ erDiagram
     shipments ||--o{ shipment_events : tracked
     warehouses ||--o{ inventory : holds
     products ||--o{ inventory : stocked
+    product_types ||--o{ products : types
     warehouses ||--o{ inventory_logs : logs
+    products ||--o{ inventory_logs : logged
     warehouses ||--o{ inventory_reservations : reserves
+    products ||--o{ inventory_reservations : reserves-item
     warehouses ||--o{ inventory_transfers : "from/to"
     departments ||--o{ employees : employs
     employees ||--o{ employees : manages
@@ -1629,6 +1697,7 @@ erDiagram
 | problems | 分类 | categories | M:N | problem_categories | CASCADE（题删关联删） |
 | problems | 知识点 | tags | M:N | problem_tags | CASCADE |
 | datasets | 版本 | dataset_versions | 1:N | UNIQUE(dataset_id,version) | RESTRICT（版本可追溯） |
+| datasets | 题目归属 | problems | 1:N | FK dataset_id（v1.1） | RESTRICT |
 | problems | 数据集 | dataset_versions | N:1 | FK dataset_version_id | RESTRICT |
 | problems | 用例 | problem_test_cases | 1:N | FK problem_id | RESTRICT |
 | submissions | 结果 | submission_results | 1:1 | UNIQUE(submission_id) | CASCADE |
@@ -1711,7 +1780,8 @@ erDiagram
 ```mermaid
 erDiagram
     datasets ||--o{ dataset_versions : "包含版本"
-    dataset_versions ||--o{ problems : "绑定数据集"
+    datasets ||--o{ problems : "归属数据集"
+    dataset_versions ||--o{ problems : "绑定数据集版本"
     problems ||--o{ problem_categories : "属于"
     categories ||--o{ problem_categories : "包含"
     problems ||--o{ problem_tags : "关联知识点"
@@ -1719,7 +1789,7 @@ erDiagram
     problems ||--o{ problem_test_cases : "拥有测试用例"
     problems ||--o{ submissions : "接收提交"
     users ||--o{ submissions : "发起提交"
-    submissions ||--|| submission_results : "产生判题摘要"
+    submissions ||--o| submission_results : "产生判题摘要"
     users ||--o{ user_problem_progress : "记录做题进度"
     problems ||--o{ user_problem_progress : "对应进度"
 
@@ -1735,9 +1805,10 @@ erDiagram
         uuid dataset_id FK
         int version
         string seed_script_version
-        string practice_schema_name UK
+        string practice_schema_name   // v1.1：非唯一，多数据集可共享同一物理 schema
         string checksum
         enum status
+        enum health_status
         timestamptz created_at
     }
     problems {
@@ -1747,6 +1818,7 @@ erDiagram
         string title
         enum difficulty
         enum status
+        uuid dataset_id FK
         uuid dataset_version_id FK
         int version
         int judge_version
@@ -1865,12 +1937,16 @@ erDiagram
 | 13 | idx_audit_logs_actor_created / idx_audit_logs_resource | audit_logs | 管理审计检索 | B-tree |
 | 14 | idx_lessons_course_sort | lessons(course_id,sort_order) | 课程章节顺序 | B-tree |
 | 15 | idx_challenge_tasks_sort | challenge_tasks(challenge_id,sort_order) | 挑战任务顺序 | B-tree |
+| 16 | idx_problems_dataset（v1.1） | problems(dataset_id) | 按数据集筛题、健康检查联动 | B-tree |
+| 17 | idx_problems_updated（v1.1） | problems(updated_at DESC) | PRD 5.5「最近更新」排序 | B-tree |
+| 18 | idx_upp_user_status（v1.1） | user_problem_progress(user_id,status) | Dashboard/Progress 完成度统计 | B-tree |
+| 19 | idx_sessions_expires（v1.1） | sessions(expires_at) | 过期会话定时清理（§7.5） | B-tree |
 
 ### 6.2 索引设计原则
 
 1. **复合索引列序 = 等值列在前、范围/排序列在后**：如 `(user_id, created_at DESC)` 同时服务"某用户最近提交"和"Dashboard 活动流"前缀。
 2. **部分索引收窄热点小集合**：`QUEUED/RUNNING` 提交占比低但查询频繁（监控），全量索引浪费；同理 `status='DISABLED'` 用户。
-3. **覆盖 Dashboard 聚合**：`idx_submissions_user_created` 使"最近 N 条提交"走 Index Only Scan（created_at、id 均在索引中）；通过率类聚合可加 `(user_id, status)` INCLUDE (problem_id) 作为 P1 优化。
+3. **覆盖 Dashboard 聚合**：`idx_submissions_user_created` 使"最近 N 条提交"免去排序、沿索引序取前 N 行（严格 Index Only Scan 还需 INCLUDE 覆盖列，默认不回表覆盖）；通过率类聚合可加 `(user_id, status)` INCLUDE (problem_id) 作为 P1 优化。
 4. **大表预留分区**：`user_playground_queries`、`audit_logs`、`submissions`（预计年增百万级）按月 `RANGE (created_at)` 分区为 P2 选项；分区后唯一键需含分区键，届时以 `(submission_id, test_case_id, created_at)` 调整（同时间写入约束可放宽为应用层幂等锁）。
 5. **Practice 库索引**：只为"高频题型的正确姿势"建索引（时间、外键、状态），并**故意保留若干无索引列**（如 `orders.channel`）供高级题讲解全表扫描 vs Index Scan。教学环境优先可解释性。
 6. **性能目标对照（PRD 10.2）**：题目列表分页 P95 ≤ 500ms 依赖 #2/#3/#4；Dashboard 聚合避免全量扫描依赖 #5；SQL 执行超时由 `statement_timeout` 兜底而非索引。
@@ -1889,7 +1965,9 @@ erDiagram
 ### 6.4 特殊约束与触发器
 
 ```sql
--- 1) 跨表一致性：problems.dataset_version_id 指定时必须属于 problems.dataset_id
+-- 1) 跨表一致性：problems.dataset_version_id 指定的版本必须属于 problems.dataset_id
+--    （v1.1 起 problems.dataset_id 为 NOT NULL 实列，本触发器引用有效；
+--     因涉及 dataset_versions 上的写入时序，采用 DEFERRED 约束触发器在事务提交时校验）
 CREATE FUNCTION chk_prob_dataset_version() RETURNS trigger AS $$
 BEGIN
   IF NEW.dataset_version_id IS NOT NULL THEN
@@ -1940,15 +2018,19 @@ Worker 在**单个 Platform 事务**内：
 | problems | problem_categories / problem_tags | `CASCADE` | 关联随题目 |
 | problems | submissions / user_problem_progress / problem_test_cases | `RESTRICT` | **有提交或判题历史的题目不可删除**，只能归档（PRD §6.3） |
 | problems | challenge_tasks / lesson_problem_links | `RESTRICT` | 被课程/挑战引用的题目不可删除 |
+| datasets | dataset_versions / problems | `RESTRICT` | 被题目引用的数据集不可删除（v1.1 新增 problems.dataset_id） |
 | dataset_versions | problems / submissions | `RESTRICT` | 被引用的数据版本不可删除，只能 `DEPRECATED` |
 | submissions | submission_results / submission_test_results | `CASCADE` | 结果随提交 |
-| courses | lessons；lessons | lesson_problem_links / user_lesson_progress | `CASCADE` |
-| challenges | challenge_tasks；users | user_challenges / user_challenge_tasks | `CASCADE` |
+| courses | lessons | `CASCADE` | 删课程级联删章节 |
+| lessons | lesson_problem_links / user_lesson_progress | `CASCADE` | 关联与学习进度随章节删除 |
+| challenges | challenge_tasks / user_challenges | `CASCADE` | 挑战子题与用户挑战进度随挑战删除 |
+| users | user_challenges / user_challenge_tasks | `CASCADE` | 挑战进度属于账号 |
 
 ### 7.2 唯一性约束清单
 
 - `users.email`、`sessions.refresh_token_hash`、`submissions.idempotency_key`
-- `problems.slug`、`problems.problem_number`、`dataset_versions(dataset_id, version)`、`dataset_versions.practice_schema_name`
+- `problems.slug`、`problems.problem_number`、`dataset_versions(dataset_id, version)`
+  （v1.1：`dataset_versions.practice_schema_name` 已取消唯一——多个逻辑数据集可共享同一物理 schema）
 - 关联表复合主键：`user_roles`、`problem_categories`、`problem_tags`、`lesson_problem_links`、`user_lesson_progress`、`user_challenge_tasks`
 - `lessons(course_id, slug)`、`challenge_tasks(challenge_id, problem_id)`
 - `submission_results.submission_id`、`submission_test_results(submission_id, test_case_id)`
@@ -1993,7 +2075,7 @@ GRANT SELECT ON v_public_test_cases TO app_platform; -- 控制器层只查视图
 - [x] 提交记录锁定题目版本/判题版本/数据集版本，历史可复现（§3.5 submissions 冗余列）
 - [x] 隐藏测试数据服务端隔离（§7.4 视图 + 权限）
 - [x] 多重集合比较、排序敏感、数值容差按题配置（§3.4 problem_test_cases 列）
-- [x] 事务类题专用隔离执行位（problems.is_transactional + §7.4 sandbox_ro/sandbox_txn）
+- [x] 事务类题专用隔离执行位（problems.is_transactional；沙箱只读角色与事务题一次性隔离库见 §1.1 / §4.2 说明）
 - [x] 完成状态唯一键防重复计数（§3.6 复合 PK；§6.5 事务）
 - [x] 审计日志不可变、RBAC、会话轮换支撑（§3.1、§3.6）
 - [x] PRD 8.2 全部核心表 + 8.3 业务表/扩展表齐备（§3、§4）
@@ -2011,9 +2093,11 @@ GRANT SELECT ON v_public_test_cases TO app_platform; -- 控制器层只查视图
 | Phase 6 | saas/insurance 数据集、事务题一次性容器库、分区策略 |
 | Phase 7 | 备份（pgBackRest PITR）、只读副本分流 Dashboard 聚合 |
 
+> **P2 候选：题目内容版本快照表**。当前 `problems.version` 只是递增计数器，历史题目内容不可回溯（`submissions.problem_version` 仅用于关联）。若后续需要"按提交复现当时的题面"，可引入 `problem_revisions`（problem_id + version 复合主键、内容 JSONB 全量快照、编辑者、时间戳），在题目发布/编辑时追加写入。v1 暂不建表。
+
 ---
 
-**文档结束** — 本设计覆盖 Prisma Schema、PostgreSQL 表结构、ERD、索引、约束与表关系，并与 PRD v1.0 各章节验收项逐条对齐。
+**文档结束** — 本设计覆盖 Prisma Schema、PostgreSQL 表结构、ERD、索引、约束与表关系，并与 PRD v1.1 各章节验收项逐条对齐。
 ---
 
 ## 附录 A：qianwen 基线原 Prisma Schema 存档
