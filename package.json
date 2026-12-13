@@ -4,10 +4,10 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start",
-    "lint": "eslint"
+    "dev:web": "pnpm -F web dev",
+    "build:web": "pnpm -F web build",
+    "start:web": "pnpm -F web start",
+    "lint:web": "pnpm -F web lint"
   },
   "keywords": [],
   "author": "Steven Liu",
